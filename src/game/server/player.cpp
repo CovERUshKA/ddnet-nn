@@ -683,12 +683,12 @@ void CPlayer::TryRespawn(vec2 _SpawnPos)
 
 void CPlayer::UpdatePlaytime()
 {
-	m_LastPlaytime = time_get();
+	m_LastPlaytime = ::time_get();
 }
 
 void CPlayer::AfkTimer()
 {
-	m_Afk = g_Config.m_SvMaxAfkTime != 0 && m_LastPlaytime < time_get() - time_freq() * g_Config.m_SvMaxAfkTime;
+	m_Afk = g_Config.m_SvMaxAfkTime != 0 && m_LastPlaytime < ::time_get() - time_freq() * g_Config.m_SvMaxAfkTime;
 }
 
 void CPlayer::SetAfk(bool Afk)
@@ -703,9 +703,9 @@ void CPlayer::SetAfk(bool Afk)
 
 	// Ensure that the AFK state is not reset again automatically
 	if(Afk)
-		m_LastPlaytime = time_get() - time_freq() * g_Config.m_SvMaxAfkTime - 1;
+		m_LastPlaytime = ::time_get() - time_freq() * g_Config.m_SvMaxAfkTime - 1;
 	else
-		m_LastPlaytime = time_get();
+		m_LastPlaytime = ::time_get();
 }
 
 int CPlayer::GetDefaultEmote() const
@@ -873,7 +873,7 @@ void CPlayer::ProcessScoreResult(CScorePlayerResult &Result)
 			break;
 		case CScorePlayerResult::MAP_VOTE:
 			GameServer()->m_VoteType = CGameContext::VOTE_TYPE_OPTION;
-			GameServer()->m_LastMapVote = time_get();
+			GameServer()->m_LastMapVote = ::time_get();
 
 			char aCmd[256];
 			str_format(aCmd, sizeof(aCmd),

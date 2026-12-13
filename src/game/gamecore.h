@@ -275,7 +275,13 @@ public:
 	void Reset();
 	void TickDeferred();
 	void Tick(bool UseInput, bool DoDeferredTick = true);
-	void Move();
+	struct MapMovement
+	{
+		vec2 StartPos, StartVel, EndPos, EndVel;
+		float Ramp = 0.f;
+	};
+	MapMovement ComputeMapMovement() const;
+	void Move(const MapMovement *pPrepared = nullptr);
 
 	void Read(const CNetObj_CharacterCore *pObjCore);
 	void Write(CNetObj_CharacterCore *pObjCore);

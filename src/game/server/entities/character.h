@@ -36,6 +36,11 @@ public:
 	void PreTick();
 	void Tick() override;
 	void TickDeferred() override;
+	void PrepareMapMovement()
+	{
+		m_PreparedMovement = m_Core.ComputeMapMovement();
+		m_HasPreparedMovement = true;
+	}
 	void TickPaused() override;
 	void Snap(int SnappingClient) override;
 	void SwapClients(int Client1, int Client2) override;
@@ -88,6 +93,8 @@ public:
 	int64_t TeamMask();
 
 private:
+	CCharacterCore::MapMovement m_PreparedMovement{};
+	bool m_HasPreparedMovement = false;
 	// player controlling this character
 	class CPlayer *m_pPlayer;
 

@@ -2459,6 +2459,7 @@ if(SERVER)
     NN/NeuralNetwork.cpp
     NN/NeuralNetwork.h
     NN/ProximalPolicyOptimization.h
+    NN/PhysicsWorkers.h
     NN/VolleyballRewards.h
     antibot.cpp
     antibot.h
@@ -2578,6 +2579,7 @@ if(SERVER)
   target_include_directories(${TARGET_SERVER} PRIVATE ${PNG_INCLUDE_DIRS})
   if(NEURAL_NETWORK_TRAINING)
     target_compile_definitions(${TARGET_SERVER} PRIVATE NEURAL_NETWORK_TRAINING)
+    target_link_libraries(${TARGET_SERVER} Threads::Threads)
   endif()
 
   find_package(CUDAToolkit REQUIRED)

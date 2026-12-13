@@ -483,16 +483,29 @@ void CCharacterCore::TickDeferred()
 		m_Vel = normalize(m_Vel) * 6000;
 }
 
-void CCharacterCore::Move()
+CCharacterCore::MapMovement CCharacterCore::ComputeMapMovement() const
 {
-	float RampValue = VelocityRamp(length(m_Vel) * 50, m_Tuning.m_VelrampStart, m_Tuning.m_VelrampRange, m_Tuning.m_VelrampCurvature);
+	const float Ramp = VelocityRamp(length(m_Vel) * 50, m_Tuning.m_VelrampStart, m_Tuning.m_VelrampRange, m_Tuning.m_VelrampCurvature);
+	MapMovement Result{m_Pos, m_Vel, m_Pos, vec2(m_Vel.x * Ramp, m_Vel.y), Ramp};
+	m_pCollision->MoveBox(&Result.EndPos, &Result.EndVel, PhysicalSizeVec2(), 0);
+	return Result;
+}
 
-	m_Vel.x = m_Vel.x * RampValue;
-
+void CCharacterCore::Move(const MapMovement *pPrepared)
+{
+	const float RampValue = VelocityRamp(length(m_Vel) * 50, m_Tuning.m_VelrampStart, m_Tuning.m_VelrampRange, m_Tuning.m_VelrampCurvature);
+	const vec2 OldVel(m_Vel.x * RampValue, m_Vel.y);
 	vec2 NewPos = m_Pos;
-
-	vec2 OldVel = m_Vel;
-	m_pCollision->MoveBox(&NewPos, &m_Vel, PhysicalSizeVec2(), 0);
+	if(pPrepared && pPrepared->StartPos == m_Pos && pPrepared->StartVel == m_Vel && pPrepared->Ramp == RampValue)
+	{
+		NewPos = pPrepared->EndPos;
+		m_Vel = pPrepared->EndVel;
+	}
+	else
+	{
+		m_Vel = OldVel;
+		m_pCollision->MoveBox(&NewPos, &m_Vel, PhysicalSizeVec2(), 0);
+	}
 
 	m_Colliding = 0;
 	if(m_Vel.x < 0.001f && m_Vel.x > -0.001f)

@@ -12,6 +12,11 @@
 
 #include <algorithm>
 #include <utility>
+#ifdef NEURAL_NETWORK_TRAINING
+#include <array>
+#include <cstdlib>
+#include <engine/server/NN/PhysicsWorkers.h>
+#endif
 
 //////////////////////////////////////////////////
 // game world
@@ -308,6 +313,27 @@ void CGameWorld::Tick()
 		}
 		//printf("3: %f\n", summe / (float)time_freq());
 		//decide_time = time_get_impl();
+
+#ifdef NEURAL_NETWORK_TRAINING
+		// Workers read the collision map and touch only their own prepared result.
+		// Keep tee interactions, quantization and shared world updates in order.
+		static const int Threads = [] {
+			const char *pCount = std::getenv("DDNET_NN_PHYSICS_THREADS");
+			return pCount ? std::clamp(std::atoi(pCount), 1, 16) : 1;
+		}();
+		if(Threads > 1)
+		{
+			std::array<CCharacter *, MAX_CLIENTS> apCharacters;
+			size_t Count = 0;
+			for(auto *pEnt = m_apFirstEntityTypes[ENTTYPE_CHARACTER]; pEnt && Count < apCharacters.size(); pEnt = pEnt->m_pNextTypeEntity)
+				apCharacters[Count++] = static_cast<CCharacter *>(pEnt);
+			if(Count >= 16)
+			{
+				static Volleyball::PhysicsWorkers Workers(Threads);
+				Workers.Run(Count, [&](size_t Index) { apCharacters[Index]->PrepareMapMovement(); });
+			}
+		}
+#endif
 
 		for(auto *pEnt : m_apFirstEntityTypes)
 			for(; pEnt;)

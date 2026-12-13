@@ -6,8 +6,10 @@
 #include "Models.h"
 #include "ProximalPolicyOptimization.h"
 // #include <iostream>
-#include <omp.h>
+#include <cstdlib>
+#include <cstring>
 #include "ModelManager.h"
+#include "VolleyballRewards.h"
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAGraph.h>
 #include <torch/optim/schedulers/reduce_on_plateau_scheduler.h>
@@ -17,28 +19,32 @@
 //#include <future> // For std::async and std::future
 #include <nvToolsExt.h>
 #include <filesystem>
+#include <fstream>
 
 namespace fs = std::filesystem;
 
-int64_t n_in = 40;
+static_assert(sizeof(ModelInputInputs) == 60 * sizeof(float));
+static_assert(offsetof(ModelInputInputs, ball_direction) == 40 * sizeof(float));
+int64_t n_in = sizeof(ModelInputInputs) / sizeof(float);
 int64_t n_out = 7;
 int64_t h_start = 1024; // 1024 256
 int64_t h_lstm = 256; // 256
 int64_t seq_len = 32;
 int64_t lstm_layers = 1; // 1024 256
-double std_dev = 0.37; // log(0.37) ~ -1
+double std_dev = 0.35;
 double learning_rate = 5e-5;
-double actor_learning_rate = 3e-4; // 3e-4
-double log_std_learning_rate = 1e-4; // 1e-4
-double critic_learning_rate = 1e-3; // 1e-3
+double actor_learning_rate = 1e-4;
+double log_std_learning_rate = 0.00001;
+double critic_learning_rate = 3e-4;
 double lstm_learning_rate = 1e-4; // 1e-4
 //double weight_decay = 0.0001;
 
-int64_t mini_batch_size = 8000; // 4096, 8192, 16384, 32768
+int64_t mini_batch_size = 4096;
 int64_t count_mini_batches = 1;
 int64_t max_mini_batch_size = 8000; // 4096, 8192, 16384, 32768
-int64_t ppo_epochs = 4;
-double ent_coef = 1e-2; // Entropy coefficient
+int64_t ppo_epochs = 3;
+// Keep discrete exploration active throughout the long training run.
+constexpr double ent_coef = 1e-3;
 //double min_ent_coef = 2e-3;
 //double ent_decay_factor = 0.95;
 double clip_param = 0.2; // Default: 0.2
@@ -46,12 +52,16 @@ float gamma = 0.99f; // Default: 0.99f Discount factor
 float lambda = 0.95f; // GAE lambda
 
 float old_models_train = 0.2f; // Percent of old models
-int count_cached_old_models = 100; // old_models_train * ((float)count_bots / 2.f)
+int count_cached_old_models = 16;
+static Volleyball::Matchmaking s_Pfsp;
 
 int warmup_index = 0;
 
 ActorCritic ac_update;
 ActorCritic ac_work;
+static ActorCritic anchor, challenger;
+static torch::Tensor challengerH, challengerC;
+static torch::Tensor anchorH, anchorC;
 std::shared_ptr<torch::optim::Adam> opt;
 //std::shared_ptr<torch::optim::ReduceLROnPlateauScheduler> scheduler;
 
@@ -61,22 +71,20 @@ std::vector<int> input_to_model_id;
 torch::Tensor input_to_model_id_tensor_old_indexes;
 torch::Tensor input_to_model_id_tensor_current_indexes;
 bool graph_recorded = false;
+bool graph_enabled = true;
+bool graph_validating = false;
+torch::Tensor graph_uniform, graph_std, graph_actions, graph_log_probs;
+torch::Tensor pinned_observations, pinned_actions;
 
 // Tested CUDA Graphs and it produced numerical instability with XMP profile turned on. Turn XMP profile off and make sure the system is stable.
 // Graph old model tensors
 torch::Tensor graph_input_tensors,
 			graph_h_input_tensors,
-			graph_c_input_tensors,
-			graph_output_tensors,
-			graph_h_output_tensors,
-			graph_c_output_tensors;
+			graph_c_input_tensors;
 // Graph current model tensors
 torch::Tensor graph_main_input_tensor,
 			graph_h_main_input_tensor,
-			graph_c_main_input_tensor,
-			graph_main_output_tensor,
-			graph_h_main_output_tensor,
-			graph_c_main_output_tensor;
+			graph_c_main_input_tensor;
 at::cuda::CUDAGraph graph;
 at::cuda::CUDAStream graph_stream = at::cuda::getStreamFromPool();
 
@@ -131,6 +139,9 @@ void generate_random_hyperparameters()
 
 void ModelManager::ResetCUDAGraph()
 {
+	graph.reset();
+	graph_recorded = false;
+	warmup_index = 0;
 	if(!input_to_model_id.empty())
 	{
 		// Convert input_to_model_id to a tensor for use in the graph
@@ -154,22 +165,33 @@ void ModelManager::ResetCUDAGraph()
 		graph_input_tensors = torch::empty({old_models_count, n_in}, torch::kCUDA);
 		graph_h_input_tensors = torch::zeros({lstm_layers, old_models_count, h_lstm}, torch::kCUDA);
 		graph_c_input_tensors = torch::zeros({lstm_layers, old_models_count, h_lstm}, torch::kCUDA);
-		graph_output_tensors = torch::empty({old_models_count, ac_work->n_out}, torch::kCUDA);
-		graph_h_output_tensors = torch::zeros({lstm_layers, old_models_count, h_lstm}, torch::kCUDA);
-		graph_c_output_tensors = torch::zeros({lstm_layers, old_models_count, h_lstm}, torch::kCUDA);
 	}
 	int current_models_count = count_bots - old_bots_indexes.size();
 	graph_main_input_tensor = torch::empty({current_models_count, n_in}, torch::kCUDA);
 	graph_h_main_input_tensor = torch::zeros({lstm_layers, current_models_count, h_lstm}, torch::kCUDA);
 	graph_c_main_input_tensor = torch::zeros({lstm_layers, current_models_count, h_lstm}, torch::kCUDA);
-	graph_main_output_tensor = torch::empty({current_models_count, ac_work->n_out}, torch::kCUDA);
-	graph_h_main_output_tensor = torch::zeros({lstm_layers, current_models_count, h_lstm}, torch::kCUDA);
-	graph_c_main_output_tensor = torch::zeros({lstm_layers, current_models_count, h_lstm}, torch::kCUDA);
-	graph_recorded = false;
-	graph.reset();
-	// Forcefully clear the CUDA cache to free up cached memory from previous graphs
-	c10::cuda::CUDACachingAllocator::emptyCache();
-	warmup_index = 0;
+	if(is_training)
+	{
+		graph_uniform = torch::empty({current_models_count, 7}, torch::kCUDA);
+		graph_std = ac_update->log_std_.detach().exp().to(device);
+		graph_actions = torch::empty({count_bots, 5}, torch::kCUDA);
+		graph_log_probs = torch::zeros({count_bots, 1}, torch::kCUDA);
+		auto pinned = torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32).pinned_memory(true);
+		pinned_observations = torch::empty({count_bots, n_in}, pinned);
+		pinned_actions = torch::empty({count_bots, 5}, pinned);
+	}
+}
+
+double ModelManager::AimStd(int axis) const
+{
+	const auto values = ac_update->log_std_.detach();
+	return (axis < 0 ? values.mean() : values.select(0, axis)).exp().item<double>();
+}
+
+void ModelManager::ApplySchedule()
+{
+	torch::NoGradGuard guard;
+	ac_update->log_std_.clamp_(std::log(0.08), std::log(0.35));
 }
 
 ModelManager::ModelManager(bool is_training, std::string train_folder, size_t batch_size, size_t count_players, uint64_t seed) :
@@ -177,6 +199,9 @@ ModelManager::ModelManager(bool is_training, std::string train_folder, size_t ba
 {
 	this->is_training = is_training;
 	this->train_folder = train_folder;
+	s_Pfsp = Volleyball::Matchmaking{};
+	const char *pfsp = std::getenv("DDNET_NN_PFSP");
+	s_Pfsp.Enabled = !pfsp || std::string(pfsp) != "0";
 
 	printf("CUDA is available: %d\n", torch::cuda::is_available());
 
@@ -184,6 +209,19 @@ ModelManager::ModelManager(bool is_training, std::string train_folder, size_t ba
 
 	ac_update->Initialize(n_in, n_out, h_start, h_lstm, lstm_layers, std_dev);
 	ac_work->Initialize(n_in, n_out, h_start, h_lstm, lstm_layers, std_dev);
+	const char *graph_flag = std::getenv("DDNET_NN_CUDA_GRAPH");
+	graph_enabled = !graph_flag || std::strcmp(graph_flag, "0") != 0;
+	const char *precision_flag = std::getenv("DDNET_NN_BF16");
+	if(precision_flag && std::strcmp(precision_flag, "1") == 0)
+	{
+		int gpu = 0;
+		cudaDeviceProp prop{};
+		const bool supported = cudaGetDevice(&gpu) == cudaSuccess &&
+			cudaGetDeviceProperties(&prop, gpu) == cudaSuccess && prop.major >= 8;
+		ac_update->BFloat16Heads = ac_work->BFloat16Heads = supported;
+		std::cout << (supported ? "BF16 linear layers enabled" : "BF16 unavailable on this GPU; using FP32") << std::endl;
+	}
+
 
 	h_lstm_states_saved = torch::zeros({lstm_layers, count_bots, h_lstm}, torch::kCUDA);
 	c_lstm_states_saved = torch::zeros({lstm_layers, count_bots, h_lstm}, torch::kCUDA);
@@ -266,6 +304,7 @@ ModelManager::ModelManager(bool is_training, std::string train_folder, size_t ba
 	//Sleep(7000);
 	// opt(ac->parameters(), 1e-3);
 	ac_update->train(is_training);
+	ApplySchedule();
 	printf("Copying...\n");
 	try
 	{
@@ -284,7 +323,7 @@ ModelManager::ModelManager(bool is_training, std::string train_folder, size_t ba
 		PPO::Initilize(batch_size, count_bots, n_in, lstm_layers, h_lstm, seq_len);
 		//int botes = count_bots - old_bots_indexes.size();
 		//ac_work->presample_normal((batch_size / botes) * 1.5, botes);
-		cout << "Learning rate: " << learning_rate
+		std::cout << "Learning rate: " << learning_rate
 		     << " Actor learning rate: " << actor_learning_rate
 		     << " Critic learning rate: " << critic_learning_rate
 			<< " Gamma: " << gamma
@@ -293,7 +332,7 @@ ModelManager::ModelManager(bool is_training, std::string train_folder, size_t ba
 		    << " Standard deviation: " << gamma
 			<< " clip_param: " << clip_param
 			<< " Epochs: " << ppo_epochs
-			<< " Mini batch size: " << mini_batch_size << endl;
+			<< " Mini batch size: " << mini_batch_size << std::endl;
 		std::cout << "actor_network: " << ac_update->actor_network << std::endl;
 		std::cout << "critic_network: " << ac_update->critic_network << std::endl;
 	}
@@ -328,6 +367,74 @@ bool ModelManager::ResetAllBotsMemory()
 	return true;
 }
 
+void ModelManager::PrepareAnchor(const std::string &source)
+{
+	torch::NoGradGuard guard;
+	const auto prefix = train_folder + "/models/anchor";
+	const auto previous = source + "/models/anchor";
+	if(!source.empty() && fs::exists(previous + "_v3.txt"))
+	{
+		std::ifstream meta(previous + "_v3.txt");
+		if(!(meta >> AnchorStep) || AnchorStep < 0)
+			throw std::runtime_error("Invalid volleyball anchor step");
+		fs::copy_file(previous + "_model.pt", prefix + "_model.pt");
+	}
+	else
+	{
+		AnchorStep = TrainingStep;
+		torch::save(ac_update, prefix + "_model.pt");
+	}
+	anchor = ActorCritic();
+	anchor->Initialize(n_in, n_out, h_start, h_lstm, lstm_layers, std_dev);
+	torch::load(anchor, prefix + "_model.pt");
+	anchor->eval();
+	anchor->BFloat16Heads = ac_work->BFloat16Heads;
+	anchor->to(device);
+	std::ofstream meta(prefix + "_v3.txt");
+	if(!(meta << AnchorStep << std::endl))
+		throw std::runtime_error("Cannot save volleyball anchor metadata");
+}
+
+void ModelManager::Archive(const std::string &file)
+{
+	torch::save(ac_update, train_folder + "/models/" + file);
+}
+
+void ModelManager::LoadChallenger(const std::string &file)
+{
+	torch::NoGradGuard guard;
+	challenger = ActorCritic();
+	challenger->Initialize(n_in, n_out, h_start, h_lstm, lstm_layers, std_dev);
+	torch::load(challenger, train_folder + "/models/" + file);
+	challenger->eval();
+	challenger->BFloat16Heads = ac_work->BFloat16Heads;
+	challenger->to(device);
+	ChallengerFile = file;
+}
+
+void ModelManager::SetLeagueOpponent(const std::string &file)
+{
+	// This actor runs outside the CUDA graph and is separate from PPO weights.
+	torch::NoGradGuard guard;
+	torch::load(anchor, train_folder + "/models/" + file);
+	anchor->to(device);
+	anchor->eval();
+}
+
+void ModelManager::ObservePoint(int oldBot, bool learnerWon)
+{
+	const int index = input_to_model_id.at(oldBot);
+	s_Pfsp.Records[s_Pfsp.Cache.at(index)].Add(learnerWon, TrainingStep);
+}
+
+void ModelManager::ResetAnchor()
+{
+	anchorH = torch::zeros({lstm_layers, EvaluationCourts, h_lstm}, device);
+	anchorC = torch::zeros_like(anchorH);
+	challengerH = torch::zeros_like(anchorH);
+	challengerC = torch::zeros_like(anchorH);
+}
+
 bool ModelManager::LoadModels(std::string folder_path, std::string main_model_name, bool load_previous)
 {
 	if(!fs::exists(folder_path))
@@ -336,14 +443,26 @@ bool ModelManager::LoadModels(std::string folder_path, std::string main_model_na
 		return false;
 	}
 
-	torch::load(ac_update, folder_path + "\\models\\" + main_model_name + "_model.pt");
+	std::ifstream meta(folder_path + "\\models\\" + main_model_name + "_v3.txt");
+	if(!(meta >> TrainingStep) || TrainingStep < 0)
+	{
+		std::cerr << "Expected a volleyball v3 checkpoint (60 observations). Start training with DDNET_NN_RESUME=fresh." << std::endl;
+		return false;
+	}
+	const auto weights = folder_path + "/models/" + (ChallengerFile.empty() ? main_model_name + "_model.pt" : ChallengerFile);
+	torch::load(ac_update, weights);
+	// V3 checkpoints may contain a frozen parameter in the existing third Adam group.
+	ac_update->log_std_.set_requires_grad(is_training);
 	if(is_training)
 	{
 		torch::load(*opt, folder_path + "\\models\\" + main_model_name + "_optimizer.pt");
 	}
 
-	std::cout << "Main model loaded path: " << folder_path + "\\models\\" + main_model_name + "_model.pt" << std::endl;
+	std::cout << "Main model loaded path: " << weights << std::endl;
 
+	ApplySchedule();
+	if(is_training)
+		graph_std.copy_(ac_update->log_std_.detach().exp());
 	if(is_training && load_previous)
 	{
 		std::string previous_models_folder = folder_path + "\\models\\previous";
@@ -369,8 +488,10 @@ bool ModelManager::LoadModels(std::string folder_path, std::string main_model_na
 			}
 		}
 
-		ReloadCachedModels();
+		// Defer the cache until both checkpoint directories and ratings are restored.
 	}
+	if(is_training)
+		s_Pfsp.Load(folder_path + "/models");
 
 	if(is_training)
 	{
@@ -420,38 +541,32 @@ bool ModelManager::ReloadCachedModels()
 
 		old_ac.clear();
 
-		// Vector to store .pt files
-		std::vector<fs::directory_entry> model_files;
-
-		// Iterate over all files in the folder
-		for(const auto &entry : fs::directory_iterator(previous_models_folder))
+		s_Pfsp.Cache.clear();
+		const auto root = train_folder + "/models/";
+		std::vector<std::string> files;
+		for(const std::string dir : {"previous/", "rated/"})
+			if(fs::is_directory(root + dir))
+				for(const auto &entry : fs::directory_iterator(root + dir))
+					if(entry.is_regular_file() && entry.path().extension() == ".pt")
+						files.push_back(dir + entry.path().filename().string());
+		std::sort(files.begin(), files.end());
+		std::shuffle(files.begin(), files.end(), s_Pfsp.Rng);
+		// Keep the champion and latest challenger in the 16-model GPU cache.
+		for(const auto &name : {LeagueRecent, LeagueLeader})
 		{
-			// Check if the file is a regular file and has a .pt extension
-			if(entry.is_regular_file() && entry.path().extension() == ".pt")
-			{
-				model_files.push_back(entry);
-			}
+			auto it = std::find(files.begin(), files.end(), name);
+			if(it != files.end())
+				std::rotate(files.begin(), it, it + 1);
 		}
-
-		// Sort files by last modification time (oldest first)
-		//std::sort(model_files.begin(), model_files.end(), compare_by_modification_time);
-
-		// Randomly shuffle model files
-		// TODO: Implement seed control for reproducibility
-		std::random_device rd;
-		std::mt19937 gen(rd());
-		std::shuffle(model_files.begin(), model_files.end(), gen);
-
-		// Iterate over all files in the folder
-		for(const auto &entry : model_files)
+		for(const auto &file : files)
 		{
-			std::string model_filename = entry.path().filename().string();
-			std::string model_path = previous_models_folder + "\\" + model_filename;
-
+			const auto model_path = root + file;
+			s_Pfsp.Cache.push_back(file);
 			ActorCritic old_model;
 			old_model->Initialize(n_in, n_out, h_start, h_lstm, lstm_layers, std_dev);
 			torch::load(old_model, model_path);
 			old_model->eval();
+			old_model->BFloat16Heads = ac_work->BFloat16Heads;
 			old_model->to(device);
 			old_ac.push_back(old_model);
 			if(old_ac.size() == count_cached_old_models)
@@ -469,20 +584,6 @@ bool ModelManager::ReloadCachedModels()
 	}
 
 	return true;
-}
-
-// Sample from a categorical distribution for a batch
-torch::Tensor sample_categorical_batch(torch::Tensor probs)
-{
-	// Sample using multinomial (1 sample per row)
-	return torch::multinomial(probs, 1, /*replacement=*/true);
-}
-
-// Sample from a Bernoulli distribution for a batch (boolean output)
-torch::Tensor sample_bernoulli_batch(torch::Tensor probs)
-{
-	auto rand = torch::rand_like(probs); // Sample random numbers
-	return (rand < probs); // Return boolean tensor
 }
 
 // Helper function for old model batch processing
@@ -517,50 +618,16 @@ torch::Tensor process_old_model_batch(torch::Tensor outputs)
 		1);
 }
 
-// Helper function for main network processing
-torch::Tensor
-process_main_network(torch::Tensor av_current, bool validating = false)
+// Fresh uniform inputs are generated before every replay, including the first.
+static torch::Tensor SampleActions(const torch::Tensor &logits, const torch::Tensor &uniform, const torch::Tensor &stddev)
 {
-	torch::Tensor angle_logits = av_current.slice(1, 0, 2);
-	torch::Tensor dir_logits = av_current.slice(1, 2, 5);
-	torch::Tensor hook_logits = av_current.slice(1, 5, 6);
-	torch::Tensor hammer_logits = av_current.slice(1, 6, 7);
-
-	auto angles = torch::tanh(angle_logits);
-	//printf("keke\n");
-
-	// Directions
-	auto dir_probs = torch::softmax(dir_logits, 1);
-	auto directions = (ac_work->is_training() && !validating) ? sample_categorical_batch(dir_probs) : torch::argmax(dir_probs, 1).unsqueeze(1);
-
-	// Hooks/Hammers
-	auto hooks = torch::sigmoid(hook_logits);
-	auto hammers = torch::sigmoid(hammer_logits);
-	//printf("3131\n");
-
-	if(ac_work->is_training() && !validating)
-	{
-		angles = ac_work->fast_normal(angles, ac_work->log_std_);
-		//std::cout << angles << std::endl;
-		hooks = sample_bernoulli_batch(hooks);
-		hammers = sample_bernoulli_batch(hammers);
-	}
-	else
-	{
-		hooks = hooks > 0.5;
-		hammers = hammers > 0.5;
-	}
-
-	//printf("111\n");
-	/*std::cout << angles.sizes() << std::endl;
-	std::cout << directions.sizes() << std::endl;
-	std::cout << hooks.sizes() << std::endl;
-	std::cout << hammers.sizes() << std::endl;*/
-
-
-	auto catted = torch::cat({angles, directions.to(torch::kFloat32), hooks.to(torch::kFloat32), hammers.to(torch::kFloat32)}, 1);
-
-	return catted;
+	auto normal = (-2.f * uniform.slice(1, 0, 2).clamp_min(1.e-7).log()).sqrt() *
+		(uniform.slice(1, 2, 4) * (2.f * M_PI)).cos();
+	auto aim = logits.slice(1, 0, 2).tanh() + stddev * normal;
+	auto cdf = logits.slice(1, 2, 5).softmax(1).cumsum(1).slice(1, 0, 2);
+	auto direction = (uniform.slice(1, 4, 5) >= cdf).sum(1, true).to(torch::kFloat32);
+	auto buttons = (uniform.slice(1, 5, 7) < logits.slice(1, 5, 7).sigmoid()).to(torch::kFloat32);
+	return torch::cat({aim, direction, buttons}, 1);
 }
 
 std::vector<ModelOutput> ModelManager::Decide(
@@ -580,162 +647,136 @@ std::vector<ModelOutput> ModelManager::Decide(
 
 	std::vector<ModelOutput> outputs;
 
-	//torch::Tensor old_indexes_cpu = torch::from_blob(old_bots_indexes.data(), {(long long)old_bots_indexes.size()}, torch::kInt32).to(precision);
-	torch::Tensor state_cpu = torch::from_blob(input_inputs.data(), {(long long)input_inputs.size(), sizeof(ModelInputInputs) / 4}, torch::kF32).to(precision);
-	auto state_gpu = state_cpu.to(device, true);
-
+	if(input_inputs.empty())
+		return outputs;
+	const auto rows = static_cast<int64_t>(input_inputs.size());
+	torch::Tensor hostActions;
 	if(!is_training)
 	{
-		TORCH_CHECK(input_inputs.size() <= count_bots, "Too many active volleyball bots");
-		input_to_model_id_tensor_current_indexes = torch::arange((int64_t)input_inputs.size(), torch::kCUDA);
-		graph_main_input_tensor = state_gpu;
-		graph_h_main_input_tensor = h_lstm_states.narrow(1, 0, input_inputs.size()).contiguous();
-		graph_c_main_input_tensor = c_lstm_states.narrow(1, 0, input_inputs.size()).contiguous();
-		auto [logits, h, c] = ac_work->actor_forward(state_gpu, graph_h_main_input_tensor, graph_c_main_input_tensor);
-		graph_main_output_tensor = logits;
-		graph_h_main_output_tensor = h;
-		graph_c_main_output_tensor = c;
+		TORCH_CHECK(rows <= count_bots, "Too many active volleyball bots");
+		auto state = torch::from_blob(input_inputs.data(), {rows, n_in}, torch::kFloat32).to(device);
+		auto [logits, h, c] = ac_work->actor_forward(state,
+			h_lstm_states.narrow(1, 0, rows).contiguous(),
+			c_lstm_states.narrow(1, 0, rows).contiguous());
+		h_lstm_states.narrow(1, 0, rows).copy_(h);
+		c_lstm_states.narrow(1, 0, rows).copy_(c);
+		hostActions = process_old_model_batch(logits).cpu();
 	}
 	else
 	{
-		if(!old_bots_indexes.empty())
+		TORCH_CHECK(rows == count_bots, "Training court count changed during rollout");
+		if(graph_validating != validating)
 		{
-			graph_input_tensors.copy_(state_gpu.index_select(0, input_to_model_id_tensor_old_indexes), true);
-			//printf("C2\n");
-			graph_h_input_tensors.copy_(h_lstm_states.index_select(1, input_to_model_id_tensor_old_indexes), true);
-			//printf("C3\n");
-			graph_c_input_tensors.copy_(c_lstm_states.index_select(1, input_to_model_id_tensor_old_indexes), true);
+			ResetCUDAGraph();
+			graph_validating = validating;
 		}
-		//printf("D\n");
-
-		graph_main_input_tensor.copy_(state_gpu.index_select(0, input_to_model_id_tensor_current_indexes), true);
+		std::memcpy(pinned_observations.data_ptr<float>(), input_inputs.data(), rows * sizeof(ModelInputInputs));
+		// Replay owns this per-decision tensor. Only the pinned host staging is reused.
+		auto state = pinned_observations.to(device, true);
+		graph_main_input_tensor.copy_(state.index_select(0, input_to_model_id_tensor_current_indexes), true);
 		graph_h_main_input_tensor.copy_(h_lstm_states.index_select(1, input_to_model_id_tensor_current_indexes), true);
 		graph_c_main_input_tensor.copy_(c_lstm_states.index_select(1, input_to_model_id_tensor_current_indexes), true);
-		//printf("RR\n");
 		h_lstm_states_saved = h_lstm_states.clone();
 		c_lstm_states_saved = c_lstm_states.clone();
 
-		now = std::chrono::high_resolution_clock::now();
-		time_pre_forward = std::chrono::duration<double>(now - measure_time).count() * 1000.;
+		if(!old_bots_indexes.empty())
+		{
+			graph_input_tensors.copy_(state.index_select(0, input_to_model_id_tensor_old_indexes), true);
+			graph_h_input_tensors.copy_(h_lstm_states.index_select(1, input_to_model_id_tensor_old_indexes), true);
+			graph_c_input_tensors.copy_(c_lstm_states.index_select(1, input_to_model_id_tensor_old_indexes), true);
+		}
+		if(!validating)
+			graph_uniform.uniform_(0, 1);
+		const auto forwardStart = std::chrono::high_resolution_clock::now();
+		time_pre_forward = std::chrono::duration<double, std::milli>(forwardStart - measure_time).count();
 
-		measure_time = std::chrono::high_resolution_clock::now();
-		//printf("A\n");
-		auto forward = [&]() {
-			auto main_output = ac_work->actor_forward(graph_main_input_tensor, graph_h_main_input_tensor, graph_c_main_input_tensor);
-			graph_main_output_tensor.copy_(std::get<0>(main_output), true);
-			graph_h_main_output_tensor.copy_(std::get<1>(main_output), true);
-			graph_c_main_output_tensor.copy_(std::get<2>(main_output), true);
-
-			for(int i = 0; i < old_bots_indexes.size(); ++i)
+		auto forward = [&] {
+			auto [logits, h, c] = ac_work->actor_forward(graph_main_input_tensor, graph_h_main_input_tensor, graph_c_main_input_tensor);
+			auto sampled = validating ? process_old_model_batch(logits) : SampleActions(logits, graph_uniform, graph_std);
+			graph_actions.index_copy_(0, input_to_model_id_tensor_current_indexes, sampled);
+			// Evaluation courts occupy the first rows of both the full and current batches.
+			const auto evalRows = std::min<int64_t>(2 * EvaluationCourts, logits.size(0));
+			graph_actions.narrow(0, 0, evalRows).copy_(process_old_model_batch(logits.narrow(0, 0, evalRows)));
+			if(!validating)
+				graph_log_probs.index_copy_(0, input_to_model_id_tensor_current_indexes, ac_work->log_prob(logits, sampled));
+			h_lstm_states.index_copy_(1, input_to_model_id_tensor_current_indexes, h);
+			c_lstm_states.index_copy_(1, input_to_model_id_tensor_current_indexes, c);
+			for(size_t i = 0; i < old_bots_indexes.size(); ++i)
 			{
-				int model_id = input_to_model_id[old_bots_indexes[i]]; // get the model id for this input
-				auto av_old = old_ac[model_id]->actor_forward(
-					graph_input_tensors[i].reshape({1, ac_work->n_in}),
-					graph_h_input_tensors[0][i].reshape({lstm_layers, 1, h_lstm}),
-					graph_c_input_tensors[0][i].reshape({lstm_layers, 1, h_lstm}));
-				graph_output_tensors[i].copy_(std::get<0>(av_old).reshape({ac_work->n_out}), true); // store the result for this old model
-				graph_h_output_tensors[0][i].copy_(std::get<1>(av_old).reshape({h_lstm}), true);
-				graph_c_output_tensors[0][i].copy_(std::get<2>(av_old).reshape({h_lstm}), true);
+				auto [opponentLogits, opponentH, opponentC] = old_ac[input_to_model_id[old_bots_indexes[i]]]->actor_forward(
+					graph_input_tensors.narrow(0, i, 1), graph_h_input_tensors.narrow(1, i, 1).contiguous(),
+					graph_c_input_tensors.narrow(1, i, 1).contiguous());
+				graph_actions.narrow(0, old_bots_indexes[i], 1).copy_(process_old_model_batch(opponentLogits));
+				h_lstm_states.narrow(1, old_bots_indexes[i], 1).copy_(opponentH);
+				c_lstm_states.narrow(1, old_bots_indexes[i], 1).copy_(opponentC);
 			}
 		};
-		if(warmup_index < 3)
+		if(!graph_enabled || warmup_index < 3)
 		{
 			forward();
-			++warmup_index;
+			if(graph_enabled)
+				++warmup_index;
 		}
 		else
 		{
 			if(!graph_recorded)
 			{
-				torch::StreamGuard stream_guard{graph_stream};
+				// Input staging and warm-up ran on the caller's stream.
+				c10::cuda::getCurrentCUDAStream().synchronize();
+				torch::StreamGuard guard{graph_stream};
 				graph.capture_begin();
 				forward();
 				graph.capture_end();
 				graph_recorded = true;
 			}
-			// Capture records operations. Execute them for the current observation as well.
 			graph.replay();
 		}
+		const auto downloadStart = std::chrono::high_resolution_clock::now();
+		time_forward = std::chrono::duration<double, std::milli>(downloadStart - forwardStart).count();
+		time_normal = 0.; // Sampling is included in the graph submission above.
+		if(!validating)
+		{
+			states.push_back(state);
+			actions.push_back(graph_actions.clone());
+			log_probs.push_back(graph_log_probs.clone());
+		}
+		pinned_actions.copy_(graph_actions, true);
+		c10::cuda::getCurrentCUDAStream().synchronize();
+		hostActions = pinned_actions;
+		const auto downloaded = std::chrono::high_resolution_clock::now();
+		time_to_cpu = std::chrono::duration<double, std::milli>(downloaded - downloadStart).count();
+		measure_time = downloaded;
 	}
-	//printf("WEWE\n");
-	now = std::chrono::high_resolution_clock::now();
-	time_forward = std::chrono::duration<double>(now - measure_time).count() * 1000.;
-	measure_time = std::chrono::high_resolution_clock::now();
-	//printf("1\n");
-	torch::Tensor av_current_sampled, old_current_sampled;
-	if(old_bots_indexes.size())
+	outputs.reserve(input_inputs.size());
+	// Evaluate both policies in equal-sized batches outside graph capture and PPO.
+	if(RatingActive)
 	{
-		old_current_sampled = process_old_model_batch(graph_output_tensors);
+		auto play = [&](ActorCritic &policy, int offset, torch::Tensor &memoryH, torch::Tensor &memoryC) {
+			ModelInputInputs players[EvaluationCourts];
+			auto index = [offset](int court) { return 2 * court + ((court + offset) % 2); };
+			for(int court = 0; court < EvaluationCourts; ++court)
+				players[court] = input_inputs.at(index(court));
+			auto obs = torch::from_blob(players, {EvaluationCourts, n_in}, torch::kFloat32).to(device);
+			auto [scores, nextH, nextC] = policy->actor_forward(obs, memoryH, memoryC);
+			memoryH = nextH;
+			memoryC = nextC;
+			auto moves = process_old_model_batch(scores).cpu();
+			for(int court = 0; court < EvaluationCourts; ++court)
+				hostActions.select(0, index(court)).copy_(moves.select(0, court));
+		};
+		play(anchor, 1, anchorH, anchorC);
+		play(ChallengerFile.empty() ? ac_work : challenger, 0, challengerH, challengerC);
 	}
-
-	av_current_sampled = process_main_network(graph_main_output_tensor, validating);
-
-	now = std::chrono::high_resolution_clock::now();
-	time_normal = std::chrono::duration<double>(now - measure_time).count() * 1000.;
-	measure_time = std::chrono::high_resolution_clock::now();
-	//printf("RWEWQewqe.2\n");
-	torch::Tensor tActions_original = torch::zeros({(int)input_inputs.size(), ac_work->n_out}, device);
-	torch::Tensor tActions_sampled = torch::zeros({(int)input_inputs.size(), 5}, device);
-	tActions_original.index_copy_(0, input_to_model_id_tensor_current_indexes, graph_main_output_tensor);
-	tActions_sampled.index_copy_(0, input_to_model_id_tensor_current_indexes, av_current_sampled);
-	h_lstm_states.index_copy_(1, input_to_model_id_tensor_current_indexes, graph_h_main_output_tensor);
-	c_lstm_states.index_copy_(1, input_to_model_id_tensor_current_indexes, graph_c_main_output_tensor);
-	if(is_training && old_bots_indexes.size())
-	{
-		tActions_original.index_copy_(0, input_to_model_id_tensor_old_indexes, graph_output_tensors);
-		tActions_sampled.index_copy_(0, input_to_model_id_tensor_old_indexes, old_current_sampled);
-		h_lstm_states.index_copy_(1, input_to_model_id_tensor_old_indexes, graph_h_output_tensors);
-		c_lstm_states.index_copy_(1, input_to_model_id_tensor_old_indexes, graph_c_output_tensors);
-	}
-	//printf("QWEWQEWQEwewqe.2\n");
-	// Concatenate all actions into a single tensor
-	/*auto tActions_original = torch::cat(all_actions_original, 0).reshape({(int)input_inputs.size(), ac_work->n_out});
-	auto tActions_sampled = torch::cat(all_actions_sampled, 0).reshape({(int)input_inputs.size(), 5});*/
-	
-	now = std::chrono::high_resolution_clock::now();
-	time_to_cpu = std::chrono::duration<double>(now - measure_time).count() * 1000.;
-	measure_time = std::chrono::high_resolution_clock::now();
-	//printf("QRRRRWEWQE\n");
-	if(is_training && !validating)
-	{
-		auto tLogProbs = ac_work->log_prob(tActions_original, tActions_sampled);
-		states.push_back(state_gpu);
-		actions.push_back(tActions_sampled);
-		// values.push_back(tValues);
-		log_probs.push_back(tLogProbs);
-	}
-
-	// Process angles
-	auto angles = tActions_sampled.index({torch::indexing::Slice(), torch::indexing::Slice(0, 2)});
-	auto ataned = torch::atan2(angles.index({torch::indexing::Slice(), 1}), angles.index({torch::indexing::Slice(), 0}));
-	auto angle_x = torch::cos(ataned);
-	auto angle_y = torch::sin(ataned);
-
-	auto directions = tActions_sampled.index({torch::indexing::Slice(), torch::indexing::Slice(2, 3)});
-	auto hooks = tActions_sampled.index({torch::indexing::Slice(), torch::indexing::Slice(3, 4)});
-	auto hammers = tActions_sampled.index({torch::indexing::Slice(), torch::indexing::Slice(4, 5)});
-
-	angle_x = angle_x.to(torch::kCPU, true);
-	angle_y = angle_y.to(torch::kCPU, true);
-	directions = (directions.reshape({(int)input_inputs.size()}) - 1).to(torch::kLong).to(torch::kCPU, true);
-	hooks = hooks.reshape({(int)input_inputs.size()}).to(torch::kBool).to(torch::kCPU, true);
-	hammers = hammers.reshape({(int)input_inputs.size()}).to(torch::kBool).to(torch::kCPU, true);
-
-	// When CPU -> GPU no synchronization needed, but needed when GPU -> CPU https://pytorch.org/tutorials/intermediate/pinmem_nonblock.html
-	cudaStreamSynchronize(c10::cuda::getCurrentCUDAStream());
-	
-	auto angle_x_vec = angle_x.accessor<float, 1>(); // at::Half float
-	auto angle_y_vec = angle_y.accessor<float, 1>();
-	auto direction_indices_vec = directions.accessor<int64_t, 1>();
-	auto hook_indices_vec = hooks.accessor<bool, 1>();
-	auto hammer_indices_vec = hammers.accessor<bool, 1>();
+	auto a = hostActions.accessor<float, 2>();
 	for(size_t i = 0; i < input_inputs.size(); ++i)
 	{
+		const float x = a[i][0], y = a[i][1];
+		const float len = std::sqrt(x*x + y*y);
 		ModelOutput output;
-		output.angle = {angle_x_vec[i], angle_y_vec[i]};
-		output.direction = direction_indices_vec[i];
-		output.hook = static_cast<bool>(hook_indices_vec[i]);
-		output.hammer = static_cast<bool>(hammer_indices_vec[i]);
+		output.angle = len > 1e-7f ? vec2(x / len, y / len) : vec2(1.f, 0.f);
+		output.direction = static_cast<int>(a[i][2]) - 1;
+		output.hook = a[i][3] > 0.5f;
+		output.hammer = a[i][4] > 0.5f;
 		outputs.push_back(output);
 	}
 	now = std::chrono::high_resolution_clock::now();
@@ -795,7 +836,7 @@ void ModelManager::SaveReplays(bool& is_full)
 				}
 				else
 				{
-					mask.push_back(1);
+					mask.push_back(i >= 2 * EvaluationCourts);
 				}
 			}
 
@@ -851,7 +892,7 @@ bool ModelManager::IsOldModel(int bot_id)
 void ModelManager::ReassignOldModels()
 {
 	old_bots_indexes.clear();
-	for(size_t team_id = 0; team_id < (int)(old_models_train * (float)count_bots); team_id++)
+	for(int team_id = EvaluationCourts; team_id < std::min(count_bots / 2, EvaluationCourts + (int)(old_models_train * count_bots)); ++team_id)
 	{
 		float rande = random_float();
 		if(rande < 0.5f)
@@ -862,9 +903,13 @@ void ModelManager::ReassignOldModels()
 
 	// Track which inputs belong to old models and which belong to the current model
 	input_to_model_id.assign(count_bots, -1); // -1 means current model
+	const auto probabilities = s_Pfsp.Probabilities(TrainingStep);
+	std::discrete_distribution<int> opponent(probabilities.begin(), probabilities.end());
+	if(TrainingStep % 10 == 0)
+		s_Pfsp.Save(train_folder + "/models", TrainingStep);
 	for(size_t i = 0; i < old_bots_indexes.size(); ++i)
 	{
-		input_to_model_id[old_bots_indexes[i]] = static_cast<int>(round(random_float() * (float)(old_ac.size() - 1))); // Assign to old model
+		input_to_model_id[old_bots_indexes[i]] = opponent(s_Pfsp.Rng);
 	}
 
 	
@@ -903,12 +948,6 @@ void ModelManager::Update(double avg_reward, bool cache_model, bool &updated,
 
 	//scheduler->step(avg_reward);
 
-	if(cache_model)
-	{
-		std::string file_name = to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
-		torch::save(ac_update, train_folder + "\\models\\previous\\" + file_name + "_model.pt");
-	}
-
 	try
 	{
 		PPO::update(ac_update, ac_work, opt, rewards.size(), ppo_epochs,
@@ -926,6 +965,8 @@ void ModelManager::Update(double avg_reward, bool cache_model, bool &updated,
 	/*ent_coef -=  (1e-2 - min_ent_coef) / 300.;
 	ent_coef = std::max(min_ent_coef, ent_coef);*/
 
+	++TrainingStep;
+	ApplySchedule();
 	if(cache_model)
 	{
 		ReloadCachedModels();
@@ -952,6 +993,9 @@ void ModelManager::Save(std::string filename)
 {
 	torch::save(ac_update, filename + "_model.pt");
 	torch::save(*opt, filename + "_optimizer.pt");
+	std::ofstream meta(filename + "_v3.txt");
+	if(!(meta << TrainingStep << std::endl))
+		throw std::runtime_error("Cannot write training schedule");
 }
 
 size_t ModelManager::GetCountOfReplays()

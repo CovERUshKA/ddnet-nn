@@ -398,6 +398,13 @@ public:
 		return true;
 	}
 
+	std::pair<torch::Tensor, torch::Tensor> AdvantageMoments()
+	{
+		// Packed complete episodes only. No padding or unused capacity.
+		auto a = returns.narrow(0, 0, size()) - values.narrow(0, 0, size());
+		return {a.mean(), a.std(false).clamp_min(1.e-6)};
+	}
+
 	void begin_epoch()
 	{
 		last_index = 0;
@@ -771,11 +778,15 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 			}
 		}
 		//printf(" done!\n");
+		auto [advMean, advStd] = replay_buffer->AdvantageMoments();
 		stats.critic_mean_absolute_error = replay_buffer->get_mae();
 		stats.critic_correlation_coefficient = replay_buffer->get_correlation_coefficient();
 		
 		for(size_t i = 0; i < epochs; i++)
 		{
+			// Limit policy drift without a synchronization after every minibatch.
+			if(count_updates && approx_kl_tensor.item<double>() / count_updates > 0.02)
+				break;
 			replay_buffer->begin_epoch();
 
 			torch::Tensor values;
@@ -800,7 +811,7 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 
 				torch::Tensor cpy_ret = returns; // normalize_rewards(returnsee);
 				
-				torch::Tensor cpy_adv = compute_advantages(ac, cpy_ret, cpy_values /*cpy_sta.view({cpy_sta.size(0), 1, 4372})*/);
+				torch::Tensor cpy_adv = (cpy_ret - cpy_values - advMean) / advStd;
 
 				// printf("UPDATING1.1\n");
 				auto [action, h_out_action, c_out_action] = ac->actor_forward_sequence(cpy_sta, h_lstm, c_lstm);
@@ -830,7 +841,7 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 				//median_entropy_tensor = angle_entropy.median();
 				//mode_entropy_tensor = angle_entropy.mode(0);
 
-				torch::Tensor _entropy = angle_entropy * 0.625 + hook_entropy + hammer_entropy + direction_entropy;
+				torch::Tensor _entropy = hook_entropy + 0.5 * hammer_entropy + direction_entropy;
 				torch::Tensor entropy = _entropy.mean();
 
 				//printf("calculated\n");
@@ -877,8 +888,14 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 
 				// printf("UPDATING1.10\n");
 				if(count_updates == 0)
-					std::cout << "Pre-step max |ratio - 1|: " << (ratio.detach() - 1).abs().max().item<float>() << std::endl;
+				{
+					const float error = (ratio.detach() - 1).abs().max().item<float>();
+					std::cout << "Pre-step max |ratio - 1|: " << error << std::endl;
+					TORCH_CHECK(error < 0.01f, "Rollout and replay probabilities disagree");
+				}
 				loss.backward();
+				if(count_updates == 0)
+					TORCH_CHECK(ac->log_std_.grad().defined(), "Missing PPO gradient for aim exploration");
 				torch::nn::utils::clip_grad_norm_(ac->parameters(), 0.5f, 2.0, true);
 
 				// Accumulate on device, avoiding a CPU synchronization for each layer.
@@ -904,6 +921,10 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 				if(count_mini_batches_processed == count_mini_batches)
 				{
 					opt->step();
+					{
+						torch::NoGradGuard guard;
+						ac->log_std_.clamp_(std::log(0.08), std::log(0.35));
+					}
 					opt->zero_grad();
 
 					count_mini_batches_processed = 0;

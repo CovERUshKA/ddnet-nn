@@ -59,6 +59,14 @@ class CNeuralNetwork : public IInterface
 	std::vector<ModelOutput> vOutputs;
 	std::vector<int> vTeamTickCounter;
 	std::vector<Volleyball::Rally> m_Rallies;
+	int PracticeCourts() const;
+	int m_EvalTrials[EvaluationCourts] = {};
+	Volleyball::Evaluation m_Eval;
+	Volleyball::Benchmark m_Benchmark;
+	std::string m_BestRatedFile;
+	bool m_ResetBenchmark = false;
+	Volleyball::Standings m_Ranking;
+	std::deque<std::string> m_Unrated;
 
 	// First is distance, second is tick
 	//std::vector<std::pair<int, int>> vBotBestDistance;

@@ -11,16 +11,28 @@ def read_csv_files():
     data = {file: pd.read_csv(file) for file in csv_files}
     for file in data:
         df = data[file]
-        df['Step'] = df.index  # Add step column for easy plotting
+        df['Step'] = df.get('Policy step', df.index)
+        if 'League model' in df and os.path.isfile('models/ratings.csv'):
+            table = pd.read_csv('models/ratings.csv').set_index('Model')
+            df['League refitted'] = df['League model'].map(table['Elo'])
+            fitted = df['League refitted'].dropna()
+            df['League trend (5)'] = fitted.rolling(5, min_periods=5).mean()
+            df['League best so far'] = fitted.cummax()
+        if 'Training court decisions' in df:
+            for field in ('Cumulative ball hits', 'First contacts', 'Over-net returns', 'Credited goals'):
+                df[field + ' per 1k decisions'] = 1000 * df[field] / df['Training court decisions'].clip(lower=1)
     latest_file = max(csv_files, key=os.path.getmtime)
     return data, data[latest_file]
 
 # Function to plot a metric
 def plot_metric(fig, data, metric_name, row, col, ylabel=None, transform=None):
     for file, df in data.items():
-        y = df[metric_name][1:] if transform is None else transform(df)
+        if transform is None and metric_name not in df:
+            continue
+        sparse = metric_name.startswith(("Anchor ", "League "))
+        y = df[metric_name].dropna() if sparse else (df[metric_name] if transform is None else transform(df))
         fig.add_trace(
-            go.Scatter(x=df['Step'][1:], y=y, name=metric_name, mode='lines'),
+            go.Scatter(x=df.loc[y.index, 'Step'] if sparse else df['Step'], y=y, name=metric_name, mode='lines+markers' if sparse else 'lines'),
             row=row, col=col
         )
     fig.update_xaxes(title_text='Step', row=row, col=col)
@@ -33,25 +45,25 @@ data, last_df = read_csv_files()
 # Define metrics to plot
 metrics = [
     ("Count episodes", None),
-    ("Old episodes, %", lambda df: 200 * df["Count episodes with old"][1:] / (df["Count episodes"][1:] + df["Count episodes with old"][1:])),
-    ("Old ticks, %", lambda df: df["Count ticks with old"][1:] / (df["Count ticks with current"][1:] + df["Count ticks with old"][1:]) * 100),
+    ("Old episodes, %", lambda df: 200 * df["Count episodes with old"] / (df["Count episodes"] + df["Count episodes with old"])),
+    ("Old ticks, %", lambda df: df["Count ticks with old"] / (df["Count ticks with current"] + df["Count ticks with old"]) * 100),
     ("Average freeze time", None),
-    ("Average ball hits", lambda df: df["Cumulative ball hits"][1:] / ((df["Count episodes"][1:] + df["Count episodes with old"][1:]) / 2)),
+    ("Average ball hits", lambda df: df["Cumulative ball hits"] / ((df["Count episodes"] + df["Count episodes with old"]) / 2)),
     ("Average ball absolute velocity", None),
     ("Average ball velocity(x)", None),
     ("Average first bot reward", None),
     ("Average second bot reward", None),
-    ("Average bots reward", lambda df: (df["Average second bot reward"][1:] + df["Average first bot reward"][1:]) / 2),
-    ("Average bots reward difference", lambda df: df["Average second bot reward"][1:] - df["Average first bot reward"][1:]),
+    ("Average bots reward", lambda df: (df["Average second bot reward"] + df["Average first bot reward"]) / 2),
+    ("Average bots reward difference", lambda df: df["Average second bot reward"] - df["Average first bot reward"]),
     ("Highest reward per tick", None),
-    ("Average current-old score difference", lambda df: (df["Current bot cumulative score"][1:] - df["Old bot cumulative score"][1:]) / df["Count episodes with old"][1:]),
+    ("Average current-old score difference", lambda df: (df["Current bot cumulative score"] - df["Old bot cumulative score"]) / df["Count episodes with old"]),
     ("Actor loss", None),
     ("Critic loss", None),
     ("Critic Mean Absolute Error", None),
     ("Critic Correlation Coefficient", None),
     ("Training loss", None),
-    ("Policy loss", lambda df: df["Actor loss"][1:]),
-    ("Entropy loss", lambda df: df["Entropy"][1:] * df["Entropy coefficient"][1:]),
+    ("Policy loss", lambda df: df["Actor loss"]),
+    ("Entropy loss", lambda df: df["Entropy"] * df["Entropy coefficient"]),
     (["Entropy", "Minimal Entropy", "Maximal Entropy"], None),
     (["Angle entropy", "Minimal Angle entropy", "Maximal Angle entropy"], None),
     (["Hook entropy", "Minimal Hook entropy", "Maximal Hook entropy"], None),
@@ -69,6 +81,24 @@ metrics = [
     ("Learning rate", None),
     ("Time to update", None)
 ]
+
+if any('Eval trials' in df for df in data.values()):
+    metrics[:0] = [(name, None) for name in (
+        'Eval score', ['Eval goals', 'Eval conceded'], ['Eval contacts', 'Eval returns'],
+        'Eval trials', 'Aim std', 'Practice courts', 'Cumulative ball hits per 1k decisions',
+        'First contacts per 1k decisions', 'Over-net returns per 1k decisions',
+        'Credited goals per 1k decisions')]
+
+if any('Anchor Elo' in df and df['Anchor Elo'].notna().any() for df in data.values()):
+    metrics[:0] = [('Anchor Elo', None), (['Anchor wins', 'Anchor draws', 'Anchor losses'], None)]
+
+if any('Aim std X' in df for df in data.values()):
+    metrics[:0] = [(['Aim std X', 'Aim std Y'], None)]
+
+if any('League Elo' in df for df in data.values()):
+    metrics[:0] = [(['League refitted', 'League trend (5)', 'League best so far'], None),
+                   ('League Elo', None),
+                   (['League wins', 'League draws', 'League losses'], None)]
 
 # Number of time-related plots
 num_add_plots = 5  # Time to process and Decide profiling

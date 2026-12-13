@@ -813,7 +813,12 @@ void CCharacter::TickDeferred()
 	bool StuckBefore = Collision()->TestBox(m_Core.m_Pos, CCharacterCore::PhysicalSizeVec2());
 
 	m_Core.m_Id = m_pPlayer->GetCID();
+#ifdef NEURAL_NETWORK_TRAINING
+	m_Core.Move(m_HasPreparedMovement ? &m_PreparedMovement : nullptr);
+	m_HasPreparedMovement = false;
+#else
 	m_Core.Move();
+#endif
 	bool StuckAfterMove = Collision()->TestBox(m_Core.m_Pos, CCharacterCore::PhysicalSizeVec2());
 	m_Core.Quantize();
 	bool StuckAfterQuant = Collision()->TestBox(m_Core.m_Pos, CCharacterCore::PhysicalSizeVec2());

@@ -72,7 +72,7 @@ struct ActorCriticImpl : public torch::nn::Module
 
 		register_module("lstm", lstm);
 	    register_module("actor_network", actor_network);
-        register_parameter("log_std", log_std_);
+        register_parameter("log_std", log_std_, true);
 	    register_module("critic_network", critic_network);
 
 		this->lstm->flatten_parameters();
@@ -80,6 +80,33 @@ struct ActorCriticImpl : public torch::nn::Module
 		//std::cout << log_std_ << std::endl;
 	    return true;
     }
+
+	bool BFloat16Heads = false;
+
+	// Leave LSTM state and PPO arithmetic in FP32. Keep FP32 master weights;
+	// casts in the linear layers remain differentiable during training.
+	torch::Tensor ForwardHead(torch::nn::Sequential &head, torch::Tensor input)
+	{
+		if(!BFloat16Heads)
+			return head->forward(input);
+		input = input.to(torch::kBFloat16);
+		for(const auto &module : head->children())
+		{
+			if(auto *linear = module->as<torch::nn::Linear>())
+				input = at::linear(input, linear->weight.to(torch::kBFloat16), linear->bias.to(torch::kBFloat16));
+			else
+				input = input.relu(); // Both heads alternate Linear and ReLU.
+		}
+		return input.to(torch::kFloat32);
+	}
+
+	// The same ball-relative mean must be used for sampling and recurrent replay.
+	torch::Tensor Policy(torch::Tensor feature, torch::Tensor observation)
+	{
+		auto raw = ForwardHead(actor_network, feature);
+		auto bearing = observation.reshape({-1, n_in}).slice(1, 40, 42);
+		return torch::cat({raw.slice(1, 0, 2) + 0.85 * bearing, raw.slice(1, 2)}, 1);
+	}
 
     // Forward pass.
     auto actor_forward(torch::Tensor x) -> torch::Tensor
@@ -93,7 +120,7 @@ struct ActorCriticImpl : public torch::nn::Module
 		    auto lstm_out_tuple = lstm->forward(seq);
 		    auto lstm_out = std::get<0>(lstm_out_tuple); // [batch, 1, lstm_hidden]
 		    auto feat = lstm_out.squeeze(1); // [batch, lstm_hidden]
-		    action = actor_network->forward(feat);
+		    action = Policy(feat, x);
 	    }
 	    catch(const std::exception &e)
 	    {
@@ -122,7 +149,7 @@ struct ActorCriticImpl : public torch::nn::Module
 	    auto batch = lstm_out.size(0);
 	    auto seq_len = lstm_out.size(1);
 	    auto feat = lstm_out.reshape({batch * seq_len, this->h_lstm});
-	    auto actions_flat = actor_network->forward(feat);
+	    auto actions_flat = Policy(feat, seq);
 	    //auto actions = actions_flat.reshape({batch, seq_len, n_out});
 	    // std::cout << "actions sizes: " << lstm_out.sizes() << std::endl;
 	    return {actions_flat, h_out, c_out};
@@ -145,7 +172,7 @@ struct ActorCriticImpl : public torch::nn::Module
 	    auto batch = lstm_out.size(0);
 	    auto seq_len = lstm_out.size(1);
 	    auto feat = lstm_out.reshape({batch * seq_len, this->h_lstm});
-	    auto actions_flat = actor_network->forward(feat);
+	    auto actions_flat = Policy(feat, seq);
 	    auto actions = actions_flat.reshape({batch, seq_len, n_out});
 	    //std::cout << "actions sizes: " << lstm_out.sizes() << std::endl;
 	    return {actions, h_out, c_out};
@@ -160,7 +187,7 @@ struct ActorCriticImpl : public torch::nn::Module
 	    auto lstm_out_tuple = lstm->forward(seq);
 	    auto lstm_out = std::get<0>(lstm_out_tuple);
 	    auto feat = lstm_out.squeeze(1);
-	    torch::Tensor val = critic_network->forward(feat);
+	    torch::Tensor val = ForwardHead(critic_network, feat);
 	    return val;
     }
 
@@ -179,7 +206,7 @@ struct ActorCriticImpl : public torch::nn::Module
 	    auto batch = lstm_out.size(0);
 	    auto seq_len = lstm_out.size(1);
 	    auto feat = lstm_out.reshape({batch * seq_len, this->h_lstm});
-	    auto vals_flat = critic_network->forward(feat);
+	    auto vals_flat = ForwardHead(critic_network, feat);
 	    return {vals_flat, h_out, c_out};
     }
 
@@ -197,7 +224,7 @@ struct ActorCriticImpl : public torch::nn::Module
 	    auto batch = lstm_out.size(0);
 	    auto seq_len = lstm_out.size(1);
 	    auto feat = lstm_out.reshape({batch * seq_len, this->h_lstm});
-	    auto vals_flat = critic_network->forward(feat);
+	    auto vals_flat = ForwardHead(critic_network, feat);
 	    auto vals = vals_flat.reshape({batch, seq_len, 1});
 	    return {vals, h_out, c_out};
     }
@@ -227,7 +254,7 @@ struct ActorCriticImpl : public torch::nn::Module
 	    //printf("Copied\n");
 	    register_module("lstm", lstm);
 	    register_module("actor_network", actor_network);
-	    register_parameter("log_std", log_std_);
+	    register_parameter("log_std", log_std_, false);
 	    register_module("critic_network", critic_network);
     }
 
@@ -247,7 +274,7 @@ struct ActorCriticImpl : public torch::nn::Module
 		lstm = std::dynamic_pointer_cast<torch::nn::LSTMImpl>(other->lstm->clone());
 		this->lstm->flatten_parameters();
 	    // Copy the log_std_ parameter
-	    log_std_ = other->log_std_.clone();
+	    log_std_ = other->log_std_.detach().clone();
 	    if(!other->is_training())
 	    {
 		    this->eval();

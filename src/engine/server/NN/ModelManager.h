@@ -3,7 +3,7 @@
 
 typedef unsigned int uint;
 
-using namespace std;
+constexpr int EvaluationCourts = 6;
 
 struct ModelInputInputs
 {
@@ -89,6 +89,16 @@ struct ModelInputInputs
 	float ball_is_out_of_area;
 	// Velocity of the enemy by x and y axis
 	vec2 ball_vel;
+
+	// Keep ball_direction at indices 40 and 41 for residual aiming.
+	vec2 ball_direction;
+	vec2 relative_position;
+	vec2 relative_velocity;
+	vec2 lead5;
+	vec2 lead10;
+	float separation, hammer_range, hook_range, holding_ball, enemy_holding_ball;
+	float floor_clearance, net_clearance, wall_clearance, ball_height;
+	float fire_pressed;
 };
 
 struct ModelOutput
@@ -109,6 +119,19 @@ struct ModelOutput
 struct ModelManager
 {
 	bool is_training;
+	int TrainingStep = 0;
+	double AimStd(int axis = -1) const;
+	int AnchorStep = -1;
+	bool RatingActive = false;
+	void PrepareAnchor(const std::string &source);
+	void ResetAnchor();
+	void SetLeagueOpponent(const std::string &file);
+	void ObservePoint(int oldBot, bool learnerWon);
+	std::string LeagueLeader, LeagueRecent;
+	std::string ChallengerFile;
+	void LoadChallenger(const std::string &file);
+	void Archive(const std::string &file);
+	void ApplySchedule();
 	std::string train_folder;
 	int count_bots, iReplaysPerBot, batch_size;
 	ModelManager(bool is_training, std::string train_folder, size_t batch_size, size_t count_players, uint64_t seed);
