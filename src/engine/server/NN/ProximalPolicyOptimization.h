@@ -90,7 +90,7 @@ public:
 		//std::iota(v_all_indices.begin(), v_all_indices.end(), 0);
 		//std::shuffle(v_all_indices.begin(), v_all_indices.end(), generator);
 		//all_indices = torch::randperm(capacity, local_cuda_gen, torch::kCUDA);
-		all_indices = torch::arange(0, capacity, torch::kCUDA);
+
 	}
 
 	void add(const torch::Tensor &state,
@@ -278,7 +278,7 @@ public:
 	    //std::iota(v_all_indices.begin(), v_all_indices.end(), 0);
 	    //std::shuffle(v_all_indices.begin(), v_all_indices.end(), generator);
 	    //all_indices = torch::randperm(capacity(), local_cuda_gen, torch::kCUDA);
-	    all_indices = torch::arange(0, capacity(), torch::kCUDA);
+
     }
 
     size_t size()
@@ -398,9 +398,23 @@ public:
 		return true;
 	}
 
-	void clear_last_sample_index_counter()
+	void begin_epoch()
 	{
 		last_index = 0;
+		std::vector<int64_t> starts;
+		std::vector<int64_t> lengths;
+		for(size_t start = 0; start < size();)
+		{
+			size_t end = start + 1;
+			while(end < size() && end - start < seq_len && !dones[end - 1])
+				++end;
+			starts.push_back(start);
+			lengths.push_back(end - start);
+			start = end;
+		}
+		auto order = torch::randperm((int64_t)starts.size(), torch::kCUDA);
+		sequence_starts = torch::tensor(starts, torch::kInt64).to(torch::kCUDA).index_select(0, order);
+		sequence_lengths = torch::tensor(lengths, torch::kInt64).to(torch::kCUDA).index_select(0, order);
 	}
 
 	// MAE - Mean Absolute Error
@@ -417,7 +431,7 @@ public:
 		torch::NoGradGuard no_grad;
 
 		// Compute MAE directly without intermediate tensors
-		return torch::nn::functional::l1_loss(values, returns, torch::nn::L1LossOptions().reduction(torch::kMean))
+		return torch::nn::functional::l1_loss(values.narrow(0, 0, size()), returns.narrow(0, 0, size()), torch::nn::L1LossOptions().reduction(torch::kMean))
 			      .item<double>();
 	}
 
@@ -427,26 +441,11 @@ public:
 	{
 		torch::NoGradGuard no_grad;
 
-		// Ensure inputs are 1D and have the same size
-		if(values.dim() != returns.dim() || returns.size(0) != values.size(0))
-		{
-			throw std::invalid_argument("Inputs must be with same dimensions of tensors of the same size.");
-		}
-
-		// Compute means
-		float mean_values = values.mean().item<float>();
-		float mean_returns = returns.mean().item<float>();
-
-		// Compute covariance
-		auto cov = ((values - mean_values) * (returns - mean_returns)).mean().item<float>();
-
-		// Compute standard deviations
-		float std_values = values.std().item<float>();
-		float std_returns = returns.std().item<float>();
-
-		// Compute correlation coefficient
-		float r = cov / (std_values * std_returns);
-		return r;
+		auto predictions = values.narrow(0, 0, size());
+		auto targets = returns.narrow(0, 0, size());
+		auto x = predictions - predictions.mean();
+		auto y = targets - targets.mean();
+		return ((x * y).sum() / (x.norm() * y.norm()).clamp_min(1e-12)).item<float>();
 	}
 
 	bool next_sample(
@@ -457,129 +456,29 @@ public:
 		torch::Tensor &h_lstm_ret,
 		torch::Tensor &c_lstm_ret,
 		torch::Tensor &values_ret,
-		torch::Tensor &returns_ret
-	)
+		torch::Tensor &returns_ret,
+		torch::Tensor &valid_rows)
 	{
-		//std::deque<std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, std::vector<bool>, torch::Tensor>> batch;
-		//printf("1\n");
-
-		//if(dones_concat.size() == 0)
-		//{
-		//	// printf("creating\n");
-		//	// Sleep(3000);
-		//	//states_concatenated = torch::cat(states, 1);
-		//	// printf("states catted\n");
-		//	// Sleep(7000);
-		//	// states_concatenated = torch::Tensor();
-		//	// printf("states deleted\n");
-		//	// Sleep(7000);
-		//	//printf("1\n");
-		//	//actions_concat = torch::cat(actions, 1);
-		//	//printf("1\n");
-		//	//log_probs_concat = torch::cat(log_probs, 1).detach();
-		//	//printf("1\n");
-		//	//rewards_concat = torch::cat(rewards, 1);
-		//	//std::cout << rewards[0].sizes() << std::endl;
-		//	//std::cout << dones[0].sizes() << std::endl;
-		//	//dones_concat = torch::cat(dones, 1);
-		//	// printf("created\n");
-		//	//  advantages_concat = torch::cat(rewards, 1);
-		//	//printf("1\n");
-
-		//	states_concatenated_reshaped = states_concatenated.view({states_concatenated.sizes()[0] * states_concatenated.sizes()[1], states_concatenated.sizes()[2]});
-		//	actions_concat_reshaped = actions_concat.view({actions_concat.sizes()[0] * actions_concat.sizes()[1], actions_concat.sizes()[2]});
-		//	//printf("1\n");
-		//	log_probs_concat_reshaped = log_probs_concat.view({log_probs_concat.sizes()[0] * log_probs_concat.sizes()[1], log_probs_concat.sizes()[2]});
-		//	//printf("1\n");
-		//	// std::cout << "Rewards size: " << rewards.sizes() << " " << rewards.size(0) << std::endl;
-		//	//rewards_concat = rewards_concat.reshape({rewards_concat.numel(), 1});
-		//	//dones_concat = dones_concat.reshape({dones_concat.numel(), 1});
-		//	//printf("1\n");
-		//	// advantages_concat = advantages_concat.reshape({advantages_concat.numel()});
-		//	// printf("1\n");
-		//	for(size_t i = 0; i < count_players; i++)
-		//	{
-		//		rewards_concat.insert(rewards_concat.end(), rewards[i].begin(), rewards[i].end());
-		//		dones_concat.insert(dones_concat.end(), dones[i].begin(), dones[i].end());
-		//	}
-		//}
-
-		//printf("1\n");
-		torch::Tensor states_concatenated_ret, actions_concat_ret, log_probs_concat_ret, h_lstm_concat_ret, c_lstm_concat_ret, values_concat_ret, returns_concat_ret;
-
-		size_t start = last_index;
-		size_t end = start + batch_size;
-		if(end > size())
-		{
+		if(last_index >= sequence_starts.numel())
 			return false;
-		}
-		for(size_t i = end - 1; i < size(); i++)
-		{
-			if(dones[i])
-			{
-				end = i + 1;
-				break;
-			}
-		}
+		const size_t end = std::min<size_t>(sequence_starts.numel(), last_index + std::max<size_t>(1, batch_size / seq_len));
+		auto starts = sequence_starts.slice(0, last_index, end);
+		auto lengths = sequence_lengths.slice(0, last_index, end);
 		last_index = end;
-		int num_batches = (end - start) / seq_len;
-		end = start + num_batches * seq_len;
-		//printf("1\n");
-		/*if(start != 0 && dones_concat[start - 1] != true)
-		{
-			for(size_t i = start; i < end; i++)
-			{
-				if(dones_concat[i])
-				{
-					start = i + 1;
-					break;
-				}
-			}
-		}*/
-		//std::cout << start << " " << batch_size << std::endl;
-		//printf("1\n");
-		//dones_concat = dones_concat.reshape({dones_concat.numel(), 1});
-		//printf("1\n");
 
-		/*states_concatenated_ret = states.index({torch::indexing::Slice(start, end)});
-		actions_concat_ret = actions.index({torch::indexing::Slice(start, end)});
-		log_probs_concat_ret = log_probs.index({torch::indexing::Slice(start, end)});
-		values_concat_ret = values.index({torch::indexing::Slice(start, end)});
-		returns_concat_ret = returns.index({torch::indexing::Slice(start, end)});*/
-
-		auto group_indices = all_indices.slice(0, start, end);
-		torch::Tensor seq_start_indices = torch::arange(start, end, seq_len, torch::kCUDA);
-
-		states_concatenated_ret = states.index_select(0, group_indices).reshape({num_batches, seq_len, n_in});
-		actions_concat_ret = actions.index_select(0, group_indices);
-		log_probs_concat_ret = log_probs.index_select(0, group_indices);
-		h_lstm_concat_ret = h_lstm.index_select(1, seq_start_indices);
-		c_lstm_concat_ret = c_lstm.index_select(1, seq_start_indices);
-		values_concat_ret = values.index_select(0, group_indices);
-		returns_concat_ret = returns.index_select(0, group_indices);
-
-		//rewards_concat_ret = rewards_concat.index({torch::indexing::Slice(start, end)});
-		//dones_concat_ret = dones_concat.index({torch::indexing::Slice(start, end)});
-		//printf("ended\n");
-		//advantages_concat = advantages_concat.index({torch::indexing::Slice(start, end)});
-		//rewards_concat_ret = std::vector<float>(rewards.begin() + start, rewards.begin() + end);
-		//dones_concat_ret = std::vector<bool>(dones.begin() + start, dones.begin() + end);
-		/*std::cout << "States size: " << states_concatenated.sizes() << std::endl;
-		std::cout << "Actions size: " << actions_concat.sizes() << std::endl;
-		std::cout << "Log_probs size: " << log_probs_concat.sizes() << std::endl;
-		std::cout << "Rewards size: " << rewards_concat.sizes() << std::endl;
-		std::cout << "Advantages size: " << advantages_concat.sizes() << std::endl;
-		std::cout << "Dones size: " << dones_concat.size() << std::endl;*/
-		//printf("ereer\n");
-		//std::cout << states.sizes() << std::endl;
-		//std::sample(buffer.begin(), buffer.end(), std::back_inserter(batch), batch_size, std::mt19937{std::random_device{}()});
-		states_ret = states_concatenated_ret;
-		actions_ret = actions_concat_ret;
-		log_probs_ret = log_probs_concat_ret;
-		h_lstm_ret = h_lstm_concat_ret;
-		c_lstm_ret = c_lstm_concat_ret;
-		values_ret = values_concat_ret;
-		returns_ret = returns_concat_ret;
+		// Right padding never feeds a valid step. Exclude padding from every loss and metric.
+		auto offsets = torch::arange(seq_len, torch::kCUDA);
+		auto valid = offsets < lengths.unsqueeze(1);
+		valid_rows = valid.flatten().nonzero().flatten();
+		auto padded = (starts.unsqueeze(1) + offsets).masked_fill(~valid, 0).flatten();
+		auto indices = padded.index_select(0, valid_rows);
+		states_ret = states.index_select(0, padded).reshape({starts.numel(), seq_len, n_in});
+		h_lstm_ret = h_lstm.index_select(1, starts);
+		c_lstm_ret = c_lstm.index_select(1, starts);
+		actions_ret = actions.index_select(0, indices);
+		log_probs_ret = log_probs.index_select(0, indices);
+		values_ret = values.index_select(0, indices);
+		returns_ret = returns.index_select(0, indices);
 		return true;
 	}
 
@@ -589,7 +488,7 @@ private:
 	size_t count_players;
 	int n_in, seq_len;
 	size_t _capacity;
-	torch::Tensor states, actions, log_probs, h_lstm, c_lstm, values, returns, all_indices;
+	torch::Tensor states, actions, log_probs, h_lstm, c_lstm, values, returns, sequence_starts, sequence_lengths;
 	//torch::Tensor states_concatenated_reshaped, actions_concat_reshaped, log_probs_concat_reshaped;
 	//std::vector<int64_t> v_all_indices;
 	std::vector<float> rewards;
@@ -877,11 +776,12 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 		
 		for(size_t i = 0; i < epochs; i++)
 		{
-			replay_buffer->clear_last_sample_index_counter();
+			replay_buffer->begin_epoch();
 
 			torch::Tensor values;
 			torch::Tensor returns;
-			while(replay_buffer->next_sample(mini_batch_size, states, actions, log_probs, h_lstm, c_lstm, values, returns))
+			torch::Tensor valid_rows;
+			while(replay_buffer->next_sample(mini_batch_size, states, actions, log_probs, h_lstm, c_lstm, values, returns, valid_rows))
 			{
 				//torch::Tensor states_cpy = states;
 				//torch::Tensor log_probs_cpy = log_probs.detach();
@@ -904,7 +804,7 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 
 				// printf("UPDATING1.1\n");
 				auto [action, h_out_action, c_out_action] = ac->actor_forward_sequence(cpy_sta, h_lstm, c_lstm);
-				action = action.reshape({action.size(0) * action.size(1), action.size(2)});
+				action = action.reshape({action.size(0) * action.size(1), action.size(2)}).index_select(0, valid_rows);
 				//printf("4\n");
 				//Sleep(3000);
 				//std::cout << action.slice(0, 0, 10) << std::endl;
@@ -962,7 +862,7 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 				// printf("4.9\n");
 				// Sleep(7000);
 				auto [val, h_out_val, c_out_val] = ac->critic_forward_sequence(cpy_sta, h_lstm, c_lstm);
-				val = val.reshape({val.size(0) * val.size(1), val.size(2)});
+				val = val.reshape({val.size(0) * val.size(1), val.size(2)}).index_select(0, valid_rows);
 				// printf("5\n");
 				// Sleep(7000);
 				auto actor_loss = -torch::min(surr1, surr2).mean();
@@ -976,63 +876,28 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 				//  std::cout << "Actor Loss: " << actor_loss.item<double>() << ", Critic Loss: " << critic_loss.item<double>() << std::endl;
 
 				// printf("UPDATING1.10\n");
-				try
-				{
-					loss.backward();
-				}
-				catch(const std::exception &e)
-				{
-					std::cout << "Exception during backward pass: " << e.what() << std::endl;
-				}
+				if(count_updates == 0)
+					std::cout << "Pre-step max |ratio - 1|: " << (ratio.detach() - 1).abs().max().item<float>() << std::endl;
+				loss.backward();
+				torch::nn::utils::clip_grad_norm_(ac->parameters(), 0.5f, 2.0, true);
 
-				// Global gradient clipping specific to PPO
-				torch::nn::utils::clip_grad_norm_(ac->parameters(), 0.5f);
-				//torch::nn::utils::clip_grad_norm_(ac->critic_network->parameters(), 0.5f);
-
+				// Accumulate on device, avoiding a CPU synchronization for each layer.
 				{
 					torch::NoGradGuard no_grad;
-
-					// Compute gradient norms
-					double actor_grad_norm = 0.0;
-					double critic_grad_norm = 0.0;
 					for(const auto &param : ac->actor_parameters())
 					{
 						if(param.grad().defined())
-						{
-							actor_grad_norm += param.grad().norm().item<double>();
-						}
+							total_actor_grad_norm += param.grad().norm();
+						total_actor_weight_norm += param.norm();
 					}
 					for(const auto &param : ac->critic_parameters())
 					{
 						if(param.grad().defined())
-						{
-							critic_grad_norm += param.grad().norm().item<double>();
-						}
+							total_critic_grad_norm += param.grad().norm();
+						total_critic_weight_norm += param.norm();
 					}
-					total_actor_grad_norm += actor_grad_norm;
-					total_critic_grad_norm += critic_grad_norm;
-
-					// Compute weight norms
-					double actor_weight_norm = 0.0;
-					double critic_weight_norm = 0.0;
-					for(const auto &param : ac->actor_parameters())
-					{
-						actor_weight_norm += param.norm().item<double>();
-					}
-					for(const auto &param : ac->critic_parameters())
-					{
-						critic_weight_norm += param.norm().item<double>();
-					}
-					total_actor_weight_norm += actor_weight_norm;
-					total_critic_weight_norm += critic_weight_norm;
-
-					// Compute activation statistics
-					// auto actor_activations = ac->actor_forward(cpy_sta);
-					auto action_detached = action.detach();
-					auto actor_activation_mean = action_detached.mean().item<double>();
-					auto actor_activation_std = action_detached.std().item<double>();
-					total_actor_activation_mean += actor_activation_mean;
-					total_actor_activation_std += actor_activation_std;
+					total_actor_activation_mean += action.mean();
+					total_actor_activation_std += action.std();
 				}
 
 				count_mini_batches_processed += 1;
@@ -1043,101 +908,6 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 
 					count_mini_batches_processed = 0;
 				}
-				if(ac->actor_network->parameters()[0].isnan().any().item<bool>() || ac->actor_network->parameters()[0].isinf().any().item<bool>())
-				{
-					std::cout << "Nan or inf detected in actor_network parameters" << std::endl;
-					std::cout << states.sizes() << std::endl;
-					std::cout << actions.sizes() << std::endl;
-					std::cout << log_probs.sizes() << std::endl;
-					std::cout << values.sizes() << std::endl;
-					std::cout << returns.sizes() << std::endl;
-					std::cout << entropy << std::endl;
-					std::cout << actor_loss << std::endl;
-					std::cout << critic_loss << std::endl;
-					std::cout << loss << std::endl;
-					std::cout << "States - Mean: " << states.mean().item<double>()
-						  << ", Std: " << states.std().item<double>()
-						  << ", Min: " << states.min().item<double>()
-						  << ", Max: " << states.max().item<double>()
-						  << ", NaN Count: " << torch::isnan(states).sum().item<int64_t>()
-						  << ", Inf Count: " << torch::isinf(states).sum().item<int64_t>() << std::endl;
-					std::cout << "States (First 5 elements): " << states.index({torch::indexing::Slice(0, 5)}) << std::endl;
-
-					std::cout << "Actions - Mean: " << actions.mean().item<double>()
-						  << ", Std: " << actions.std().item<double>()
-						  << ", Min: " << actions.min().item<double>()
-						  << ", Max: " << actions.max().item<double>()
-						  << ", NaN Count: " << torch::isnan(actions).sum().item<int64_t>()
-						  << ", Inf Count: " << torch::isinf(actions).sum().item<int64_t>() << std::endl;
-					std::cout << "Actions (First 5 elements): " << actions.index({torch::indexing::Slice(0, 2000)}) << std::endl;
-
-					// Find the maximum value and the index of the maximum value
-					torch::Tensor max_value_tensor = std::get<0>(actions.max(1)); // Max value along the first dimension (rows)
-					int64_t max_index = max_value_tensor.argmax().item<int64_t>(); // Index of max value
-
-					// Print the row with the maximum value
-					std::cout << "Row index with max value: " << max_index << std::endl;
-					std::cout << "Values in that row: " << actions[max_index] << std::endl;
-
-					std::cout << "Values - Mean: " << values.mean().item<double>()
-						  << ", Std: " << values.std().item<double>()
-						  << ", Min: " << values.min().item<double>()
-						  << ", Max: " << values.max().item<double>()
-						  << ", NaN Count: " << torch::isnan(values).sum().item<int64_t>()
-						  << ", Inf Count: " << torch::isinf(values).sum().item<int64_t>() << std::endl;
-
-					std::cout << "Returns - Mean: " << returns.mean().item<double>()
-						  << ", Std: " << returns.std().item<double>()
-						  << ", Min: " << returns.min().item<double>()
-						  << ", Max: " << returns.max().item<double>()
-						  << ", NaN Count: " << torch::isnan(returns).sum().item<int64_t>()
-						  << ", Inf Count: " << torch::isinf(returns).sum().item<int64_t>() << std::endl;
-
-					std::cout << "Old Log Prob - Mean: " << old_log_prob.mean().item<double>()
-						  << ", Std: " << old_log_prob.std().item<double>()
-						  << ", Min: " << old_log_prob.min().item<double>()
-						  << ", Max: " << old_log_prob.max().item<double>() << std::endl;
-
-					std::cout << "New Log Prob - Mean: " << new_log_prob.mean().item<double>()
-						  << ", Std: " << new_log_prob.std().item<double>()
-						  << ", Min: " << new_log_prob.min().item<double>()
-						  << ", Max: " << new_log_prob.max().item<double>() << std::endl;
-
-					std::cout << "Advantages - Mean: " << cpy_adv.mean().item<double>()
-						  << ", Std: " << cpy_adv.std().item<double>()
-						  << ", Min: " << cpy_adv.min().item<double>()
-						  << ", Max: " << cpy_adv.max().item<double>() << std::endl;
-
-					for(const auto &param : ac->actor_parameters())
-					{
-						if(param.grad().defined())
-						{
-							std::cout << "Actor Grad - Mean: " << param.grad().mean().item<double>()
-								  << ", Std: " << param.grad().std().item<double>()
-								  << ", Min: " << param.grad().min().item<double>()
-								  << ", Max: " << param.grad().max().item<double>() << std::endl;
-						}
-					}
-
-					/*std::cout << "Entropy: " << entropy.item<double>()
-						  << ", Log Std - Mean: " << ac->log_std_.mean().item<double>()
-						  << ", Std: " << ac->log_std_.std().item<double>()
-						  << ", Min: " << ac->log_std_.min().item<double>()
-						  << ", Max: " << ac->log_std_.max().item<double>() << std::endl;*/
-
-					auto clipped_ratio = torch::clamp(ratio, 1. - clip_param, 1. + clip_param);
-					std::cout << "Clipped Ratio - Mean: " << clipped_ratio.mean().item<double>()
-						  << ", Std: " << clipped_ratio.std().item<double>()
-						  << ", Min: " << clipped_ratio.min().item<double>()
-						  << ", Max: " << clipped_ratio.max().item<double>() << std::endl;
-					system("PAUSE");
-
-				}
-				// torch::nn::utils::clip_grad_norm_(ac->parameters(), 1.0); // Clip gradients
-				// printf("UPDATING1.11\n");
-				// bb = ac->normal_actor(action);
-
-				// printf("UPDATING1.12\n");
 				total_actor_loss_tensor += actor_loss.detach();
 				total_critic_loss_tensor += critic_loss.detach();
 				total_loss_tensor += loss.detach();
@@ -1162,7 +932,7 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 
 				// Policy Probability Ratio
 				mean_ratio_tensor += ratio.detach().mean();
-				std_ratio_tensor += ratio.detach().std();
+				std_ratio_tensor += ratio.detach().std(false);
 				min_ratio_tensor += ratio.detach().min();
 				max_ratio_tensor += ratio.detach().max();
 
@@ -1170,7 +940,7 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 				{
 					torch::NoGradGuard no_grad;
 
-					auto approx_kl = (old_log_prob - new_log_prob).detach().mean();
+					auto approx_kl = (ratio - 1 - (new_log_prob - old_log_prob)).mean();
 					//std::cout << approx_kl << std::endl;
 					approx_kl_tensor += approx_kl;
 				}

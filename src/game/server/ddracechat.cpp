@@ -1117,6 +1117,11 @@ void CGameContext::ConStartFightNN(IConsole::IResult *pResult, void *pUserData)
 		{
 			int Team = pController->m_Teams.GetFirstEmptyTeam();
 
+			if(Team <= 0 || !pSelf->NeuralNetwork()->CanStartFight(pPlayer->GetCID()))
+			{
+				pSelf->SendChatTarget(pPlayer->GetCID(), "Cannot start another volleyball match here.");
+				return;
+			}
 			if(pPlayer->m_Last_Team + (int64_t)pSelf->Server()->TickSpeed() * g_Config.m_SvTeamChangeDelay > pSelf->Server()->Tick())
 			{
 				pSelf->Console()->Print(IConsole::OUTPUT_LEVEL_STANDARD, "chatresp",
@@ -1150,7 +1155,7 @@ void CGameContext::ConStartFightNN(IConsole::IResult *pResult, void *pUserData)
 
 				CServer* server = (CServer*)pSelf->Server();
 
-				pSelf->NeuralNetwork()->StartFight(pPlayer, pResult->GetInteger(0));
+				pSelf->NeuralNetwork()->StartFight(pPlayer, pResult->GetInteger(0), Team);
 
 				/*auto pMainBot = server->AddBot("NN");
 				auto main_character = pMainBot->GetCharacter();

@@ -33,10 +33,10 @@ data, last_df = read_csv_files()
 # Define metrics to plot
 metrics = [
     ("Count episodes", None),
-    ("Old episodes, %", lambda df: df["Count episodes with old"][1:] / df["Count episodes"][1:] * 100),
+    ("Old episodes, %", lambda df: 200 * df["Count episodes with old"][1:] / (df["Count episodes"][1:] + df["Count episodes with old"][1:])),
     ("Old ticks, %", lambda df: df["Count ticks with old"][1:] / (df["Count ticks with current"][1:] + df["Count ticks with old"][1:]) * 100),
     ("Average freeze time", None),
-    ("Average ball hits", lambda df: df["Cumulative ball hits"][1:] / (df["Count episodes"][1:] / 2)),
+    ("Average ball hits", lambda df: df["Cumulative ball hits"][1:] / ((df["Count episodes"][1:] + df["Count episodes with old"][1:]) / 2)),
     ("Average ball absolute velocity", None),
     ("Average ball velocity(x)", None),
     ("Average first bot reward", None),
@@ -50,7 +50,7 @@ metrics = [
     ("Critic Mean Absolute Error", None),
     ("Critic Correlation Coefficient", None),
     ("Training loss", None),
-    ("Policy loss", lambda df: df["Critic loss"][1:] * 0.5 - df["Actor loss"][1:]),
+    ("Policy loss", lambda df: df["Actor loss"][1:]),
     ("Entropy loss", lambda df: df["Entropy"][1:] * df["Entropy coefficient"][1:]),
     (["Entropy", "Minimal Entropy", "Maximal Entropy"], None),
     (["Angle entropy", "Minimal Angle entropy", "Maximal Angle entropy"], None),
@@ -102,12 +102,12 @@ row = (len(metrics) // ncols) + 1
 col = (len(metrics) % ncols) + 1
 for file, df in data.items():
     fig.add_trace(
-        go.Scatter(x=df['Step'], y=df['First bot cumulative score'] / (df['Count episodes'] / 2), 
+        go.Scatter(x=df['Step'], y=df['First bot cumulative score'] / ((df['Count episodes'] + df['Count episodes with old']) / 2),
                    name=f'First bot {file[:-4]}', mode='lines'),
         row=row, col=col
     )
     fig.add_trace(
-        go.Scatter(x=df['Step'], y=df['Second bot cumulative score'] / (df['Count episodes'] / 2), 
+        go.Scatter(x=df['Step'], y=df['Second bot cumulative score'] / ((df['Count episodes'] + df['Count episodes with old']) / 2),
                    name=f'Second bot {file[:-4]}', mode='lines'),
         row=row, col=col
     )
@@ -128,15 +128,15 @@ def ema_tb(y, smoothing=0.9):
 row = ((len(metrics) + 1) // ncols) + 1
 col = ((len(metrics) + 1) % ncols) + 1
 for file, df in data.items():
-    first_bot_avg_score = df['First bot cumulative score'] / (df['Count episodes'] / 2)
-    second_bot_avg_score = df['Second bot cumulative score'] / (df['Count episodes'] / 2)
+    first_bot_avg_score = df['First bot cumulative score'] / ((df['Count episodes'] + df['Count episodes with old']) / 2)
+    second_bot_avg_score = df['Second bot cumulative score'] / ((df['Count episodes'] + df['Count episodes with old']) / 2)
     fig.add_trace(
         go.Scatter(x=df['Step'], y=(first_bot_avg_score + second_bot_avg_score) / 2, 
                    name=f'Average score {file[:-4]}', mode='lines'),
         row=row, col=col
     )
     fig.add_trace(
-        go.Scatter(x=df['Step'], y=ema_tb((first_bot_avg_score + second_bot_avg_score) / 2), 
+        go.Scatter(x=df['Step'], y=ema_tb((first_bot_avg_score + second_bot_avg_score) / 2),
                    name=f'Average score smoothed {file[:-4]}', mode='lines'),
         row=row, col=col
     )

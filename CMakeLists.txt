@@ -1,7 +1,4 @@
-cmake_minimum_required(VERSION 2.8.12...3.19.1)
-if(CMAKE_VERSION VERSION_LESS 3.12)
-  cmake_policy(VERSION ${CMAKE_VERSION})
-endif()
+cmake_minimum_required(VERSION 3.18...3.19.1)
 
 set(CMAKE_OSX_DEPLOYMENT_TARGET 10.13 CACHE INTERNAL "")
 if(CMAKE_OSX_DEPLOYMENT_TARGET VERSION_LESS 10.13)
@@ -120,6 +117,8 @@ option(ANTIBOT "Enable support for a dynamic anticheat library (not provided, se
 option(HEADLESS_CLIENT "Build the client without graphics" OFF)
 option(CLIENT "Compile client" ON)
 option(SERVER "Compile server" ON)
+option(NEURAL_NETWORK_TRAINING "Build the DDNet NN server in training mode" OFF)
+set(DDNET_LIBTORCH_ROOT "" CACHE PATH "Root of the CUDA-enabled LibTorch distribution")
 option(TOOLS "Compile tools" ON)
 option(DOWNLOAD_GTEST "Download and compile GTest" ${AUTO_DEPENDENCIES_DEFAULT})
 option(STEAM "Build the Steam release version" OFF)
@@ -731,7 +730,7 @@ if(TARGET_OS STREQUAL "windows")
   set(PLATFORM_LIBS)
   list(APPEND PLATFORM_LIBS shlwapi) # PathIsRelativeW
   list(APPEND PLATFORM_LIBS version ws2_32) # Windows sockets
-  list(APPEND PLATFORM_LIBS bcrypt userenv) # for Rust (https://github.com/rust-lang/rust/issues/91974)
+  list(APPEND PLATFORM_LIBS bcrypt userenv ntdll) # Required by the Windows Rust standard library.
   list(APPEND PLATFORM_LIBS ole32) # CoInitialize(Ex)
   list(APPEND PLATFORM_LIBS shell32)
 elseif(TARGET_OS STREQUAL "mac")
@@ -1541,6 +1540,7 @@ set(EXPECTED_DATA
   maps/Sunny\ Side\ Up.map
   maps/Tsunami.map
   maps/Tutorial.map
+  maps/Volleyball.map
   maps/coverage.map
   maps/ctf1.map
   maps/ctf2.map
@@ -1555,6 +1555,9 @@ set(EXPECTED_DATA
   maps/dm7.map
   maps/dm8.map
   maps/dm9.map
+  maps/level_1_nn.map
+  maps/level_2_nn.map
+  maps/level_3_nn.map
   maps/license.txt
   maps7/Gold\ Mine.map
   maps7/LearnToPlay.map
@@ -2447,6 +2450,16 @@ if(SERVER)
   )
 
   set_src(ENGINE_SERVER GLOB_RECURSE src/engine/server
+    NN/AStar.cpp
+    NN/AStar.h
+    NN/ModelManager.cpp
+    NN/ModelManager.h
+    NN/Models.h
+    NN/NNStats.h
+    NN/NeuralNetwork.cpp
+    NN/NeuralNetwork.h
+    NN/ProximalPolicyOptimization.h
+    NN/VolleyballRewards.h
     antibot.cpp
     antibot.h
     authmanager.cpp
@@ -2563,6 +2576,59 @@ if(SERVER)
   )
   target_link_libraries(${TARGET_SERVER} ${LIBS_SERVER})
   target_include_directories(${TARGET_SERVER} PRIVATE ${PNG_INCLUDE_DIRS})
+  if(NEURAL_NETWORK_TRAINING)
+    target_compile_definitions(${TARGET_SERVER} PRIVATE NEURAL_NETWORK_TRAINING)
+  endif()
+
+  find_package(CUDAToolkit REQUIRED)
+  find_path(DDNET_NVTOOLSEXT_INCLUDE_DIR nvToolsExt.h
+    HINTS ${CUDAToolkit_INCLUDE_DIRS} ENV NVTOOLSEXT_PATH
+    PATHS "$ENV{ProgramFiles}/NVIDIA Corporation/NvToolsExt"
+    PATH_SUFFIXES include
+    REQUIRED
+  )
+  target_include_directories(${TARGET_SERVER} SYSTEM PRIVATE ${DDNET_NVTOOLSEXT_INCLUDE_DIR})
+  target_link_libraries(${TARGET_SERVER} CUDA::cudart)
+
+  if(MSVC)
+    # This server compiles C++ only. Link prebuilt CUDA libraries without enabling nvcc.
+    if(NOT DDNET_LIBTORCH_ROOT)
+      set(DDNET_LIBTORCH_ROOT
+        "${PROJECT_SOURCE_DIR}/ddnet-libs/libtorch-win-shared-with-deps-latest+cu/libtorch")
+    endif()
+    foreach(library torch torch_cpu torch_cuda c10 c10_cuda)
+      set(import_library "${DDNET_LIBTORCH_ROOT}/lib/${library}.lib")
+      if(NOT EXISTS "${import_library}")
+        message(FATAL_ERROR
+          "Missing ${import_library}. Set DDNET_LIBTORCH_ROOT to a Windows x64 CUDA LibTorch distribution.")
+      endif()
+      target_link_libraries(${TARGET_SERVER} "${import_library}")
+    endforeach()
+    target_include_directories(${TARGET_SERVER} SYSTEM PRIVATE
+      "${DDNET_LIBTORCH_ROOT}/include"
+      "${DDNET_LIBTORCH_ROOT}/include/torch/csrc/api/include"
+    )
+    target_compile_options(${TARGET_SERVER} PRIVATE /bigobj)
+    # Retain torch_cuda.dll and its backend registration when linking LibTorch.
+    target_link_options(${TARGET_SERVER} PRIVATE "/INCLUDE:?warp_size@cuda@at@@YAHXZ")
+    file(GLOB torch_runtime_dlls "${DDNET_LIBTORCH_ROOT}/lib/*.dll")
+    set(server_runtime_dlls ${torch_runtime_dlls})
+    foreach(runtime_file IN LISTS COPY_FILES)
+      get_filename_component(runtime_file "${runtime_file}" ABSOLUTE BASE_DIR "${PROJECT_SOURCE_DIR}")
+      list(APPEND server_runtime_dlls "${runtime_file}")
+    endforeach()
+    add_custom_command(TARGET ${TARGET_SERVER} POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${server_runtime_dlls} "$<TARGET_FILE_DIR:${TARGET_SERVER}>"
+      COMMAND_EXPAND_LISTS
+      VERBATIM
+    )
+  else()
+    find_package(Torch CONFIG REQUIRED HINTS "${DDNET_LIBTORCH_ROOT}")
+    target_include_directories(${TARGET_SERVER} SYSTEM PRIVATE ${TORCH_INCLUDE_DIRS})
+    target_link_libraries(${TARGET_SERVER} ${TORCH_LIBRARIES})
+    separate_arguments(TORCH_COMPILE_OPTIONS NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
+    target_compile_options(${TARGET_SERVER} PRIVATE ${TORCH_COMPILE_OPTIONS})
+  endif()
   list(APPEND TARGETS_OWN ${TARGET_SERVER})
   list(APPEND TARGETS_LINK ${TARGET_SERVER})
 

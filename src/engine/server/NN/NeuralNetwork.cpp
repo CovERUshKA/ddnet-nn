@@ -41,8 +41,6 @@ CGameControllerDDRace *m_pController;
 
 std::ofstream stats_logger;
 
-float volleyball_net_height = 9 * 32.f;
-
 vec2 left_spawn_pos = {162.5 * 32.f, 100.5 * 32.f};
 vec2 right_spawn_pos = {184.5 * 32.f, 100.5 * 32.f};
 vec2 ball_spawn_pos = {173.5 * 32.f, 110.5 * 32.f};
@@ -53,13 +51,6 @@ vec2 volleyball_area_sizes = volleyball_area_end - volleyball_area_start;
 vec2 volleyball_area_center = (volleyball_area_start + volleyball_area_end) / 2.f;
 //vec2 volleyball_area_left_side = (volleyball_area_start + volleyball_area_end) / 2.f;
 //vec2 volleyball_area_right_side = (volleyball_area_start + volleyball_area_end) / 2.f;
-
-vec2 volleyball_dividing_line_start = {volleyball_area_center.x, volleyball_area_start.y};
-vec2 volleyball_dividing_line_end = {volleyball_area_center.x, volleyball_area_start.y + volleyball_area_sizes.y - volleyball_net_height};
-
-vec2 volleyball_ball_left_side_spawn = {162, 116};
-vec2 volleyball_ball_right_side_spawn = {184, 116};
-vec2 volleyball_ball_center_spawn = {173, 110};
 
 vec2 volleyball_final_area_right_top_corner = {67 * 32.f, 60 * 32.f};
 
@@ -75,21 +66,20 @@ int GetFirstEmptySlotId()
 }
 
 bool GetEnemyAndBallId(int ClientID, int Team, int& enemy_id, int& ball_id) {
-	int count_found = 0;
-	for (int i = 0; i < MAX_CLIENTS && count_found < 2; ++i)
+	enemy_id = ball_id = -1;
+	for(int i = 0; i < MAX_CLIENTS; ++i)
 	{
-		if(i != ClientID && m_pController->m_Teams.m_Core.Team(i) == Team)
-		{
-			CCharacter *character = m_pGameContext->m_apPlayers[i]->GetCharacter();
-			if(character->Core()->m_DeepFrozen)
-				ball_id = i;
-			else
-				enemy_id = i;
-			count_found += 1;
-		}
+		if(i == ClientID || m_pController->m_Teams.m_Core.Team(i) != Team)
+			continue;
+		auto *character = m_pGameContext->GetPlayerChar(i);
+		if(!character)
+			continue;
+		if(character->Core()->m_DeepFrozen)
+			ball_id = i;
+		else
+			enemy_id = i;
 	}
-			
-	return count_found == 2;
+	return enemy_id >= 0 && ball_id >= 0;
 }
 
 bool InTheVolleyballArea(vec2 position)
@@ -159,30 +149,6 @@ CPlayer *CNeuralNetwork::AddBot(std::string name, vec2 spawn_pos = {0,0})
 //	return nullptr;
 //}
 
-// Function to calculate distance from point to segment using float
-float ClosestDistanceToDividingLine(vec2 ball_pos)
-{
-	// Length of a segment squared
-	float segment_length_squared = powf(volleyball_dividing_line_end.x - volleyball_dividing_line_start.x, 2) + powf(volleyball_dividing_line_end.y - volleyball_dividing_line_start.y, 2);
-
-	// If a segment degenerates into a point
-	if(segment_length_squared == 0)
-	{
-		return sqrtf(powf(ball_pos.x - volleyball_dividing_line_start.x, 2) + powf(ball_pos.y - volleyball_dividing_line_start.y, 2));
-	}
-
-	// Projection of a point onto a segment with normalization from 0 to 1
-	float t = max(0.0f, min(1.0f, ((ball_pos.x - volleyball_dividing_line_start.x) * (volleyball_dividing_line_end.x - volleyball_dividing_line_start.x) + (ball_pos.y - volleyball_dividing_line_start.y) * (volleyball_dividing_line_end.y - volleyball_dividing_line_start.y)) / segment_length_squared));
-
-	// Coordinates of the projection of a point onto a segment
-	float projection_x = volleyball_dividing_line_start.x + t * (volleyball_dividing_line_end.x - volleyball_dividing_line_start.x);
-	float projection_y = volleyball_dividing_line_start.y + t * (volleyball_dividing_line_end.y - volleyball_dividing_line_start.y);
-
-	// Distance from point to projection
-	return sqrtf(powf(ball_pos.x - projection_x, 2) + powf(ball_pos.y - projection_y, 2));
-}
-
-// team starts from 1
 // Number should be exact number like in game
 bool CNeuralNetwork::IsSwitchEnabled(int Number, int Team)
 {
@@ -218,7 +184,7 @@ void CNeuralNetwork::RespawnTeam(int Team)
 
 		bot->KillCharacter();
 
-		vLastCharacterState[bot_id].Reset();
+		vLastCharacterState[bot_id] = {};
 
 		vec2 spawn_pos;
 
@@ -288,42 +254,92 @@ void CNeuralNetwork::RespawnTeam(int Team)
 
 	vBots[ball_id]->GetCharacter()->SetDeepFrozen(true);
 	vTeamTickCounter[Team - 1] = 0;
-	vLastTouchedBall[Team - 1] = -1;
+	m_Rallies[Team - 1] = {};
 }
 
-void CNeuralNetwork::StartFight(CPlayer* player, bool right_side)
+bool CNeuralNetwork::CanStartFight(int id) const
 {
-	int Team = m_pController->m_Teams.GetFirstEmptyTeam();
+	if(is_training || m_pGameContext->Switchers().size() <= 32 || fights.size() >= count_player_bots)
+		return false;
+	for(const auto &fight : fights)
+		if(fight.human == id)
+			return false;
+	int free_slots = 0;
+	for(int i = 0; i < MAX_CLIENTS; ++i)
+		if(m_pServer->m_aClients[i].m_State == CServer::CClient::STATE_EMPTY)
+			++free_slots;
+	return free_slots >= 2;
+}
 
-	// Handle player
+void CNeuralNetwork::RemoveBot(int id)
+{
+	m_pGameContext->OnClientDrop(id, "Volleyball match ended");
+	m_pServer->m_aClients[id].Reset();
+	m_pServer->m_aClients[id].m_State = CServer::CClient::STATE_EMPTY;
+}
+
+void CNeuralNetwork::EndFight(int id)
+{
+	for(size_t i = 0; i < fights.size(); ++i)
+	{
+		const auto fight = fights[i];
+		if(fight.human != id && fight.opponent != id && fight.ball != id)
+			continue;
+		fights.erase(fights.begin() + i);
+		vBots.erase(vBots.begin() + i);
+		vInputInputs.resize(fights.size());
+		vOutputs.clear();
+		model_manager->ResetAllBotsMemory();
+		if(id != fight.opponent)
+			RemoveBot(fight.opponent);
+		if(id != fight.ball)
+			RemoveBot(fight.ball);
+		return;
+	}
+}
+
+void CNeuralNetwork::BeforeMapChange()
+{
+	while(!fights.empty())
+		EndFight(fights.back().human);
+}
+
+void CNeuralNetwork::AfterMapChange()
+{
+	m_pController = (CGameControllerDDRace *)m_pGameContext->m_pController;
+	m_pCollision = m_pGameContext->Collision();
+}
+
+void CNeuralNetwork::StartFight(CPlayer *player, bool right_side, int Team)
+{
+	auto *enemy_bot = AddBot("Bot" + to_string(GetFirstEmptySlotId()), right_side ? left_spawn_pos : right_spawn_pos);
+	auto *ball_bot = AddBot("Ball" + to_string(GetFirstEmptySlotId()), ball_spawn_pos);
+	if(!enemy_bot || !ball_bot)
+	{
+		if(enemy_bot)
+			RemoveBot(enemy_bot->GetCID());
+		if(ball_bot)
+			RemoveBot(ball_bot->GetCID());
+		return;
+	}
 	player->KillCharacter();
 	player->TryRespawn(right_side ? right_spawn_pos : left_spawn_pos);
 	m_pController->m_Teams.SetCharacterTeam(player->GetCID(), Team);
 	player->GetCharacter()->m_TeleCheckpoint = right_side ? 2 : 1;
 	player->GetCharacter()->Core()->m_Jumps = 0;
-	//printf("Spawning bot\n");
-	// Spawn enemy bot
-	CPlayer *enemy_bot = AddBot("Bot" + to_string(GetFirstEmptySlotId()));
-	vBots.push_back(enemy_bot);
-	vInputInputs.resize(vBots.size());
-	enemy_bot->KillCharacter();
-	enemy_bot->TryRespawn(right_side ? left_spawn_pos : right_spawn_pos);
 	m_pController->m_Teams.SetCharacterTeam(enemy_bot->GetCID(), Team);
 	enemy_bot->GetCharacter()->SetActiveWeapon(WEAPON_HAMMER);
 	enemy_bot->GetCharacter()->m_TeleCheckpoint = right_side ? 1 : 2;
 	enemy_bot->GetCharacter()->Core()->m_Jumps = 0;
-	//printf("2\n");
-
-	// Spawn ball
-	CPlayer *ball_bot = AddBot("Ball" + to_string(GetFirstEmptySlotId()));
-	vBots.push_back(ball_bot);
-	ball_bot->KillCharacter();
-	ball_bot->TryRespawn(ball_spawn_pos);
 	m_pController->m_Teams.SetCharacterTeam(ball_bot->GetCID(), Team);
 	ball_bot->GetCharacter()->m_TeleCheckpoint = 3;
 	ball_bot->GetCharacter()->Core()->m_Jumps = 0;
 	ball_bot->GetCharacter()->SetDeepFrozen(true);
-	//printf("3\n");
+	fights.push_back({player->GetCID(), enemy_bot->GetCID(), ball_bot->GetCID()});
+	vBots.push_back(enemy_bot);
+	vInputInputs.resize(vBots.size());
+	vOutputs.clear();
+	model_manager->ResetBotMemory((int)vBots.size() - 1);
 
 	m_pController->m_Teams.ResetRoundState(Team);
 	m_pController->m_Teams.SetTeamLock(Team, true);
@@ -391,11 +407,21 @@ void CNeuralNetwork::OnInit()
 	update_tick = count_ticks * skip_tick;
 	ticks_collected = last_update_tick = 0;
 
-	load_model = true;
-	load_previous = true;
+	load_model = false;
 	load_folder_path = "train\\1770440708738";
 	load_main_model_name = "last";
 
+	if(const char *resume = std::getenv("DDNET_NN_RESUME"))
+	{
+		load_folder_path = resume;
+		load_model = load_folder_path != "fresh";
+	}
+	if(!load_model && !is_training)
+	{
+		dbg_msg("neuralnetwork", "Live play requires a saved volleyball model");
+		exit(1);
+	}
+	load_previous = load_model && fs::is_directory(load_folder_path + "\\models\\previous");
 	bool record_initial_demo = true;
 
 	const CMapItemLayerTilemap *pTileMap = m_pGameContext->Layers()->GameLayer();
@@ -403,6 +429,11 @@ void CNeuralNetwork::OnInit()
 
 	dir_name = to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
 
+	if(is_training && (count_bots > MAX_CLIENTS || m_pGameContext->Switchers().size() <= 32))
+	{
+		dbg_msg("neuralnetwork", "Volleyball training requires %d slots and switch 32", count_bots);
+		exit(1);
+	}
 	if(is_training)
 	{
 		// printf("Creating train directory with folders...\n");
@@ -424,16 +455,9 @@ void CNeuralNetwork::OnInit()
 			if(fs_makedir(string("train\\" + dir_name + "\\demos").c_str()) != 0)
 				throw exception("Can't make demos directory");
 
-			if(load_model && fs::exists(load_folder_path + "\\stats.csv"))
+			// Reward v2 has a different scale and columns. Keep previous runs intact.
 			{
-				dbg_msg("neuralnetwork", "Copying stats file from load folder...");
-				fs::copy_file(load_folder_path + "\\stats.csv", "train\\" + dir_name + "\\stats.csv");
-				stats_logger.open("train\\" + dir_name + "\\stats.csv", std::ios_base::app);
-				dbg_msg("neuralnetwork", "Stats file copied.");
-			}
-			else
-			{
-				dbg_msg("neuralnetwork", "Creating data.csv file for statistics...");
+				dbg_msg("neuralnetwork", "Creating stats.csv file for statistics...");
 				{
 					stats_logger.open("train\\" + dir_name + "\\stats.csv");
 
@@ -498,6 +522,10 @@ void CNeuralNetwork::OnInit()
 						"Minimal Ratio",
 						"Maximal Ratio",
 						"Approximate KL Divergence",
+						"Ball hook starts",
+						"First contacts",
+						"Over-net returns",
+						"Credited goals",
 					};
 
 					// Write the CSV header
@@ -512,7 +540,7 @@ void CNeuralNetwork::OnInit()
 					stats_logger << endl;
 				}
 
-				dbg_msg("neuralnetwork", "data.csv file created and initialized.");
+				dbg_msg("neuralnetwork", "stats.csv file created and initialized.");
 			}
 		}
 		catch(const std::exception &e)
@@ -572,14 +600,12 @@ void CNeuralNetwork::OnInit()
 			// vBotLastPos.resize(count_player_bots);
 			// vBotLastVel.resize(count_player_bots);
 			vBotRewards.assign(count_bots, 0);
-			vBallLastPos.resize(count_teams);
+			m_Rallies.resize(count_teams);
 			vLastCharacterState.resize(count_bots);
 			vInputInputs.resize(count_player_bots);
 			// vInputBlocks.resize(count_bots);
 			vOutputs.resize(count_player_bots);
 			vTeamTickCounter.assign(count_teams, 0);
-			vLastTouchedBall.assign(count_teams, -1);
-			vBallControl.assign(count_teams, -1);
 			// vIsPreviouslyHooked.resize(count_bots);
 			// vPrevHookPos.resize(count_bots);
 			// vBotsSpawnPos.resize(count_bots);
@@ -600,6 +626,11 @@ void CNeuralNetwork::OnInit()
 				name += to_string(i);
 
 				auto bot = AddBot(name.c_str(), vec2(32.f, 32.f));
+				if(!bot)
+				{
+					dbg_msg("neuralnetwork", "No slot for volleyball bot %d", (int)i);
+					exit(1);
+				}
 				vBots.push_back(bot);
 			}
 
@@ -625,6 +656,7 @@ void CNeuralNetwork::OnInit()
 	ticks_per_second = 0;
 
 	decide_time = std::chrono::high_resolution_clock::now();
+	cumulative_time_to_update = 0;
 	cumulative_time_to_decide = 0;
 	cumulative_time_to_tick = 0;
 	cumulative_time_rest = 0;
@@ -662,6 +694,15 @@ void CNeuralNetwork::PreTick()
 	cumulative_time_rest += std::chrono::duration_cast<std::chrono::duration<float>>(now - decide_time).count() * 1000.f;
 	decide_time = now;
 	// Handle bots
+	if(!IsTraining())
+	{
+		for(size_t i = fights.size(); i > 0; --i)
+		{
+			const auto fight = fights[i - 1];
+			if(m_pController->m_Teams.m_Core.Team(fight.human) != m_pController->m_Teams.m_Core.Team(fight.opponent))
+				EndFight(fight.human);
+		}
+	}
 	if(m_pServer->Tick() % skip_tick == 0 && vBots.size())
 	{
 		//printf("1111\n");
@@ -691,6 +732,8 @@ void CNeuralNetwork::PreTick()
 
 			if(!bot_character)
 			{
+				if(!IsTraining())
+					++input_counter;
 				continue;
 			}
 
@@ -699,15 +742,14 @@ void CNeuralNetwork::PreTick()
 			// It is ball, because he is deep frozen
 			if(bot_character->Core()->m_DeepFrozen)
 			{
-				if(IsTraining())
-					vBallLastPos[Team - 1] = bot_character->m_Pos;
 				continue;
 			}
 
 			bot_character_core = bot_character->Core();
 
 			// Save character state
-			vLastCharacterState[i].m_FreezeTime = bot_character->m_FreezeTime;
+			if(IsTraining())
+				vLastCharacterState[i].m_FreezeTime = bot_character->m_FreezeTime;
 
 			int enemy_id = i % 3 == 0 ? i + 1 : i - 1;
 			int ball_id = i % 3 == 0 ? i + 2 : i + 1;
@@ -869,7 +911,7 @@ void CNeuralNetwork::PreTick()
 		catch(const std::exception &e)
 		{
 			std::cout << "Decide ended with an error: " << e.what() << std::endl;
-			system("PAUSE");
+			throw;
 		}
 		//printf("postee\n");
 
@@ -950,14 +992,13 @@ void CNeuralNetwork::PreOnClientPredictedEarlyInput()
 void CNeuralNetwork::PreOnClientPredictedInput()
 {
 	//printf("PreOnClientPredictedInput\n");
-	int output_counter = 0;
 	for(size_t i = 0; i < vBots.size() && vOutputs.size(); i++)
 	{
 		auto bot = vBots[i];
 
 		bot->UpdatePlaytime();
 
-		if(!bot->GetCharacter() || bot->GetCharacter()->Core()->m_DeepFrozen)
+		if(!bot->GetCharacter() || bot->GetCharacter()->Core()->m_DeepFrozen || (IsTraining() && i % 3 == 2))
 		{
 			continue;
 		}
@@ -980,7 +1021,7 @@ void CNeuralNetwork::PreOnClientPredictedInput()
 
 		if(bot_character != nullptr)
 		{
-			ModelOutput returned_model = vOutputs[output_counter]; // {0.0f}; //
+			ModelOutput returned_model = vOutputs[IsTraining() ? (i / 3) * 2 + i % 3 : i]; // {0.0f}; //
 			model_angle = returned_model.angle * 299.f;
 			model_angle.x *= rotate;
 			model_direction = returned_model.direction * rotate;
@@ -995,10 +1036,13 @@ void CNeuralNetwork::PreOnClientPredictedInput()
 		//pApplyInput.m_Jump = model_jump;
 		pApplyInput.m_Direction = model_direction;
 		pApplyInput.m_Hook = model_hook;
-		pApplyInput.m_Fire = model_hammer;
+		// DDNet counts button transitions modulo INPUT_STATE_MASK.
+		int fire = m_pGameContext->GetLastPlayerInput(bot->GetCID()).m_Fire;
+		if((fire & 1) != model_hammer)
+			fire = (fire + 1) & INPUT_STATE_MASK;
+		pApplyInput.m_Fire = fire;
 
 		m_pGameContext->OnClientPredictedEarlyInput(bot->GetCID(), &pApplyInput);
-		output_counter += 1;
 	}
 }
 
@@ -1028,45 +1072,16 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 	static float highest_reward_per_tick = 0;
 	static int count_updated = 0;
 
-	// Rewards
-	static float last_touch_goal_window = 2.5f; // If the goal was scored in 2 seconds after touching the ball - goal reward is applied
-	static float goal_reward = 6.f; // Rewards when scoring a goal
-	static float goal_penalize_reward = -3.f; // Penalizes if goaled on your side
+	static Volleyball::Metrics engagement;
+	static constexpr float divide_reward_by = 10.f;
+	static int force_stop_tick = 2000; // Decisions per match
 
-	// Spawn rewards
-	static float ball_on_center_spawn_reward = -0.3f; // -0.1f Center(at the start). This penalizes if both agents dont touch ball and it stays at spawn
-	static float ball_on_side_spawn_reward = -0.05f; // -0.1f There are 2 spawns. left side and right side. This penalizes if agents dont touch ball on their side spawn and it stays at spawn
-
-	static float ball_on_side_reward = 0.02f; // 0.1f If the ball is on your side it penalizes you, otherwise rewards you
-	static float ball_on_side_distance_reward = 0.f; // 0.1f It means that if the ball is on your side and far from the net it always penalize you on that reward, if ball is half closer to net it penalize on half, but if on enemy side it rewards
-
-	// Hard to implement ideal finding distance from ball to goal
-	static float ball_moving_towards_net_reward = 0.5f; // 0.2f 10 If the ball is on your side it rewards for moving towards net, otherwise penalize. For example if ball moves from the farthest point to net in summ it would be this reward, so it calculates delta of moving to the net in %
-	static float ball_moving_towards_goal_reward = 0.5f; // 0.2f 10 On the enemy side it rewards if ball is moving toward goal, reverse on our side
-	static float ball_moving_towards_near_goal_reward = 4.f; // 4.f On the enemy side it rewards if ball is moving toward goal in the near goal area(7 blocks), reverse on our side
-
-	static float being_in_freeze_reward = -0.2f; // -0.2f if the bot is currently freezed it penalizes you on that reward every tick
-	static float got_in_freeze_reward = -2.f; // -2.f If the bot got in freeze - it penalizes it once when it got in freeze
-	static float bot_is_grabbed_reward = 0.05f; // If the bot is currently grabbed to wall/ball applies to every tick
-	static float bot_hooked_ball_reward = 0.5f; // If the bot regained control of the ball. Applied on the first tick when ball is hooked by the bot
-	static float bot_is_holding_ball_reward = 0.05f; // If the bot is currently holding ball using hook it rewards every tick
-	static float bot_moving_towards_ball_reward = 0.1f; // Not implemented
-	static float bot_hitted_ball_reward = 0.3f; // Rewards bot for hitting ball
-
-	// Misses
-	static float bot_hammer_missed_reward = -0.2f; // Applies when bots hammer not hitted anything
-	static float bot_hook_missed_reward = -0.5f; // Applies when bots hook not hitted anything and it is retracting back to the bot
-
-	static float bot_teleported_reward = -1.f; // -1 Applies when bot teleported with ground teleporter
-	static float step_reward = -0.02f; // -0.001f Applies every tick
-	static float divide_reward_by = 10.f; // Final reward is divided by this value
-
-	static int force_stop_tick = 2000; // 2000 * skip_tick(3) / 10 = 600 seconds = 10 minutes. 10 minutes to play. If more than this - force stop.
-
-	static int current_old_shuffle_counter = 0; // Save 1 old per 4 current
+	static const int64_t training_start = time_get_impl();
+	static int completed_matches = 0;
+	static int ball_samples = 0;
 
 	//static std::vector<float> rewards;
-	static float best_average = 0.f;
+	static float best_average = -1.f;
 	static float last_saved = 9999999999999.f;
 
 	auto now = std::chrono::high_resolution_clock::now();
@@ -1074,6 +1089,32 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 
 	// size_t summerr = 0;
 	auto measure_rest = std::chrono::high_resolution_clock::now();
+	// Record contacts at physics frequency, before evaluating a goal on that tick.
+	if(IsTraining())
+	{
+		for(int team = 0; team < count_teams; ++team)
+		{
+			int first = team * 3;
+			auto *ball = vBots[first + 2]->GetCharacter();
+			if(!ball || !vBots[first]->GetCharacter() || !vBots[first + 1]->GetCharacter())
+			{
+				vLastCharacterState[first + 2].m_Interrupted = true;
+				continue;
+			}
+			bool hits[2], hooks[2];
+			for(int side = 0; side < 2; ++side)
+			{
+				auto *tee = vBots[first + side]->GetCharacter();
+				hits[side] = tee->m_HittedBall;
+				hooks[side] = tee->GetCore().m_HookedPlayer == vBots[first + 2]->GetCID();
+				tee->m_HittedBall = false;
+			}
+			const vec2 pos = ball->m_Pos;
+			m_Rallies[team].Tick((pos.x - volleyball_area_center.x) / 32.f,
+				pos.y < 110.f * 32.f, InTheVolleyballArea(pos), ball->m_TeleportNum,
+				hits, hooks, engagement);
+		}
+	}
 	if(m_pServer->Tick() % skip_tick == 0)
 	{
 		auto demo_recorder = &m_pServer->m_aDemoRecorder[MAX_CLIENTS];
@@ -1094,178 +1135,41 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 			auto second_bot_character = vBots[second_bot_id]->GetCharacter();
 			auto ball_character = vBots[ball_id]->GetCharacter();
 
-			int teleport_num = ball_character->m_TeleportNum;
-			ball_character->m_TeleportNum = 0;
-
-			auto first_bot_pos = first_bot_character->m_Pos;
-			auto second_bot_pos = second_bot_character->m_Pos;
-			auto ball_pos = ball_character->m_Pos;
-
-			float reward = 0;
-			float first_bot_reward = step_reward;
-			float second_bot_reward = step_reward;
-
-			bool goaled = false;
-
-			if(teleport_num == 1 || teleport_num == 2)
+			if(vLastCharacterState[ball_id].m_Interrupted)
 			{
-				vLastTouchedBall[team_id] = -1;
-				//reward += teleport_num == 1 ? -goal_reward : goal_reward;
-				//std::cout << teleport_num << std::endl;
-				if (teleport_num == 1)
+				model_manager->Reward(0.f, false, true);
+				model_manager->Reward(0.f, false, true);
+				RespawnTeam(team_id + 1);
+				continue;
+			}
+			auto &rally = m_Rallies[team_id];
+			rally.CheckServe(static_cast<int>(ball_character->m_Pos.x / 32.f),
+				static_cast<int>(ball_character->m_Pos.y / 32.f), length(ball_character->Core()->m_Vel));
+			auto consume = [&](CCharacter *tee, int id) {
+				const bool entered = tee->m_FreezeTime && !vLastCharacterState[id].m_FreezeTime && InTheVolleyballArea(tee->m_Pos);
+				const bool fell = tee->m_TeleportNum == 1 || tee->m_TeleportNum == 2;
+				tee->m_TeleportNum = 0;
+				tee->m_HammerMissed = tee->m_HookMissed = false;
+				return rally.Consume(id - first_bot_id, entered, fell);
+			};
+			const float first_bot_reward = consume(first_bot_character, first_bot_id);
+			const float second_bot_reward = consume(second_bot_character, second_bot_id);
+			if(rally.Goal)
+			{
+				const bool leftWins = rally.Goal == 2;
+				(leftWins ? first_bot_cumulative_score : second_bot_cumulative_score) += 1;
+				if(team_with_old)
 				{
-					first_bot_reward += goal_penalize_reward;
-					/*if(vBallControl[team_id] == 2)
-					{*/
-					bool is_last_touched = vLastCharacterState[second_bot_id].m_LastTickTouchedBallSinceScored > vLastCharacterState[first_bot_id].m_LastTickTouchedBall;
-					bool touched_in_window = m_pServer->Tick() - vLastCharacterState[second_bot_id].m_LastTickTouchedBallSinceScored < m_pServer->TickSpeed() * last_touch_goal_window;
-					if(is_last_touched || touched_in_window)
-					{
-						second_bot_reward += goal_reward;
-						vLastCharacterState[second_bot_id].ScoredGoal();
-					}
-					//}
-					vBallControl[team_id] = 1;
-					second_bot_cumulative_score += 1;
-					if(team_with_old)
-					{
-						if(second_is_old)
-							old_bot_cumulative_score += 1;
-						else
-							current_bot_cumulative_score += 1;
-					}
+					const bool oldWins = leftWins ? first_is_old : second_is_old;
+					(oldWins ? old_bot_cumulative_score : current_bot_cumulative_score) += 1;
 				}
-				else
-				{
-					/*if(vBallControl[team_id] == 1)
-					{*/
-					bool is_last_touched = vLastCharacterState[first_bot_id].m_LastTickTouchedBallSinceScored > vLastCharacterState[second_bot_id].m_LastTickTouchedBall;
-					bool touched_in_window = m_pServer->Tick() - vLastCharacterState[first_bot_id].m_LastTickTouchedBallSinceScored < m_pServer->TickSpeed() * last_touch_goal_window;
-					if(is_last_touched || touched_in_window)
-					{
-						first_bot_reward += goal_reward;
-						vLastCharacterState[first_bot_id].ScoredGoal();
-					}
-					//}
-					second_bot_reward += goal_penalize_reward;
-					vBallControl[team_id] = 2;
-					first_bot_cumulative_score += 1;
-					if(team_with_old)
-					{
-						if(first_is_old)
-							old_bot_cumulative_score += 1;
-						else
-							current_bot_cumulative_score += 1;
-					}
-				}
-				goaled = true;
+				rally = {};
+				ball_character->m_TeleportNum = 0;
 			}
 
-			if(first_bot_character->m_TeleportNum == 1)
-			{
-				first_bot_character->m_TeleportNum = 0;
-				first_bot_reward += bot_teleported_reward;
-			}
-			
-			if(second_bot_character->m_TeleportNum == 2)
-			{
-				second_bot_character->m_TeleportNum = 0;
-				second_bot_reward += bot_teleported_reward;
-			}
-
-			first_bot_reward += first_bot_character->GetCore().m_HookState == HOOK_GRABBED ? bot_is_grabbed_reward : 0;
-			second_bot_reward += second_bot_character->GetCore().m_HookState == HOOK_GRABBED ? bot_is_grabbed_reward : 0;
-
-			// Handle miss of the hook
-			if(first_bot_character->m_HookMissed)
-			{
-				first_bot_character->m_HookMissed = false;
-				first_bot_reward += bot_hook_missed_reward;
-			}
-
-			if(second_bot_character->m_HookMissed)
-			{
-				second_bot_character->m_HookMissed = false;
-				second_bot_reward += bot_hook_missed_reward;
-			}
-
-			// Handle ball hit for the first bot
-			if(first_bot_character->m_HittedBall)
-			{
-				first_bot_character->m_HittedBall = false;
-				first_bot_reward += bot_hitted_ball_reward;
-				vLastCharacterState[first_bot_id].TouchedBall(m_pServer->Tick());
-				cumulative_ball_hits += 1;
-				vLastTouchedBall[team_id] = 1;
-			}
-
-			if(first_bot_character->m_HammerMissed)
-			{
-				first_bot_character->m_HammerMissed = false;
-				first_bot_reward += bot_hammer_missed_reward;
-			}
-
-			// Handle ball hit for the second bot
-			if(second_bot_character->m_HittedBall)
-			{
-				second_bot_character->m_HittedBall = false;
-				second_bot_reward += bot_hitted_ball_reward;
-				cumulative_ball_hits += 1;
-				vLastCharacterState[second_bot_id].TouchedBall(m_pServer->Tick());
-				vLastTouchedBall[team_id] = 2;
-			}
-
-			if(second_bot_character->m_HammerMissed)
-			{
-				second_bot_character->m_HammerMissed = false;
-				second_bot_reward += bot_hammer_missed_reward;
-			}
-
-			if (first_bot_character->GetCore().m_HookedPlayer && first_bot_character->GetCore().m_HookedPlayer % 3 == 2)
-			{
-				first_bot_reward += bot_is_holding_ball_reward;
-				if(!(second_bot_character->GetCore().m_HookedPlayer % 3 == 2))
-				{
-					if(vLastTouchedBall[team_id] != 1)
-					{
-						first_bot_reward += bot_hooked_ball_reward;
-					}
-					vLastTouchedBall[team_id] = 1;
-				}
-				vLastCharacterState[first_bot_id].TouchedBall(m_pServer->Tick());
-			}
-
-			if (second_bot_character->GetCore().m_HookedPlayer && second_bot_character->GetCore().m_HookedPlayer % 3 == 2)
-			{
-				second_bot_reward += bot_is_holding_ball_reward;
-				if(!(first_bot_character->GetCore().m_HookedPlayer % 3 == 2))
-				{
-					if(vLastTouchedBall[team_id] != 2)
-					{
-						second_bot_reward += bot_hooked_ball_reward;
-					}
-					vLastTouchedBall[team_id] = 2;
-				}
-				vLastCharacterState[second_bot_id].TouchedBall(m_pServer->Tick());
-			}
-
-			// Penalize bot for being in freeze
-			first_bot_reward += first_bot_character->m_FreezeTime ? being_in_freeze_reward : 0;
-			second_bot_reward += second_bot_character->m_FreezeTime ? being_in_freeze_reward : 0;
-
-			// Penalize bot for getting in freeze once
-			if(InTheVolleyballArea(first_bot_character->m_Pos) && first_bot_character->m_FreezeTime && !vLastCharacterState[first_bot_id].m_FreezeTime)
-			{
-				first_bot_reward += got_in_freeze_reward;
-			}
-
-			if(InTheVolleyballArea(second_bot_character->m_Pos) && second_bot_character->m_FreezeTime && !vLastCharacterState[second_bot_id].m_FreezeTime)
-			{
-				second_bot_reward += got_in_freeze_reward;
-			}
-
-			if(IsSwitchEnabled(4, team_id + 1) 
-				|| (vTeamTickCounter[team_id] >= force_stop_tick && ((!team_with_old && current_old_shuffle_counter > 0) || (team_with_old && current_old_shuffle_counter == 0))))
+			++vTeamTickCounter[team_id];
+			if(IsSwitchEnabled(4, team_id + 1)
+				|| vTeamTickCounter[team_id] >= force_stop_tick)
 			{
 				match_is_done = true;
 
@@ -1279,123 +1183,19 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 					count_ticks_with_current += vTeamTickCounter[team_id];
 				}
 
-				if (current_old_shuffle_counter == 0 || team_with_old)
-					current_old_shuffle_counter = 4;
-				else
-					current_old_shuffle_counter -= 1;
-
-				// Respawn everyone in team
-				RespawnTeam(team_id + 1);
+				++completed_matches;
 			}
 			else
 			{
-				if(InTheVolleyballArea(ball_pos))
+				if(InTheVolleyballArea(ball_character->m_Pos))
 				{
-					/*if(ball_character->Core()->m_Vel.y < -2)
-					{
-						if(vLastTouchedBall[team_id] == 1)
-							vBallControl[team_id] = 1;
-						else if(vLastTouchedBall[team_id] == 2)
-							vBallControl[team_id] = 2;
-					}*/
-
+					++ball_samples;
 					cumulative_ball_speed_x += ball_character->Core()->m_Vel.x;
 					cumulative_ball_abs_speed += length(ball_character->Core()->m_Vel);
 					freeze_cumulative_time += first_bot_character->m_FreezeTime ? 1 : 0;
 					freeze_cumulative_time += second_bot_character->m_FreezeTime ? 1 : 0;
-
-					float ball_to_line_distance_normalized = ClosestDistanceToDividingLine(ball_pos) / sqrtf(pow(13.5f, 2) + pow(9, 2)) / 32.f;
-					if(ball_to_line_distance_normalized > 1.f)
-					{
-						std::cout << ball_to_line_distance_normalized << std::endl;
-					}
-
-					// Check whether the last position of the ball was also in the volleyball area
-					vec2 ball_last_pos = vBallLastPos[team_id];
-					if(InTheVolleyballArea(ball_last_pos))
-					{
-						/*if(ball_last_pos.x > volleyball_area_center.x && ball_pos.x < volleyball_area_center.x)
-							vBallControl[team_id] = 2;
-						else if (ball_last_pos.x < volleyball_area_center.x && ball_pos.x > volleyball_area_center.x)
-							vBallControl[team_id] = 1;*/
-						float ball_to_line_last_distance_normalized = ClosestDistanceToDividingLine(ball_last_pos) / sqrtf(pow(13.5f, 2) + pow(9, 2)) / 32.f;
-						float ball_to_goal_distance_normalized = (ball_pos.y - ball_last_pos.y) / 32.f / 20.f;
-						float distance_change_reward = (ball_to_line_last_distance_normalized - ball_to_line_distance_normalized) * ball_moving_towards_net_reward;
-						float distance_to_goal_reward = ball_to_goal_distance_normalized * ball_moving_towards_goal_reward;
-
-						if(ball_pos.x < volleyball_area_center.x)
-						{
-							first_bot_reward += distance_change_reward;
-							second_bot_reward += distance_to_goal_reward;
-						}
-						else if(ball_pos.x > volleyball_area_center.x)
-						{
-							first_bot_reward += distance_to_goal_reward;
-							second_bot_reward += distance_change_reward;
-						}
-
-						if(ball_pos.y > 111.f * 32.f)
-						{
-							// Calculate distance when ball is on the near goal side
-							float ball_to_near_goal_distance_normalized = (ball_pos.y - ball_last_pos.y) / 32.f / 7.f;
-							float distance_to_near_goal_reward = ball_to_near_goal_distance_normalized * ball_moving_towards_near_goal_reward;
-							float own_score_factor = abs(goal_penalize_reward / goal_reward);
-
-							if(ball_pos.x < volleyball_area_center.x)
-							{
-								first_bot_reward -= distance_to_near_goal_reward * own_score_factor;
-								if(m_pServer->Tick() - vLastCharacterState[second_bot_id].m_LastTickTouchedBallSinceScored < m_pServer->TickSpeed() * last_touch_goal_window)
-								{
-									second_bot_reward += distance_to_near_goal_reward;
-								}
-							}
-							else if(ball_pos.x > volleyball_area_center.x)
-							{
-								second_bot_reward -= distance_to_near_goal_reward * own_score_factor;
-
-								if(m_pServer->Tick() - vLastCharacterState[first_bot_id].m_LastTickTouchedBallSinceScored < m_pServer->TickSpeed() * last_touch_goal_window)
-								{
-									first_bot_reward += distance_to_near_goal_reward;
-								}
-							}
-
-						}
-					}
-					//std::cout << ball_to_line_distance_normalized << std::endl;
-					//std::cout << ball_pos.x / 32.f << " " << ball_pos.y / 32.f << std::endl;
-					int cur_block_x = (int)(ball_pos.x / 32.f);
-					int cur_block_y = (int)(ball_pos.y / 32.f);
-
-					if(volleyball_ball_center_spawn.x == cur_block_x && volleyball_ball_center_spawn.y == cur_block_y)
-					{
-						first_bot_reward += ball_on_center_spawn_reward;
-						second_bot_reward += ball_on_center_spawn_reward;
-						//printf("On center spawn\n");
-					}
-			
-					if(ball_pos.x < volleyball_area_center.x)
-					{
-						reward -= ball_on_side_reward + ball_on_side_distance_reward * ball_to_line_distance_normalized;
-						if(volleyball_ball_left_side_spawn.x == cur_block_x && volleyball_ball_left_side_spawn.y == cur_block_y)
-						{
-							first_bot_reward += ball_on_side_spawn_reward;
-							//printf("On spawn left\n");
-						}
-					}
-					else if (ball_pos.x > volleyball_area_center.x)
-					{
-						reward += ball_on_side_reward + ball_on_side_distance_reward * ball_to_line_distance_normalized;
-						if(volleyball_ball_right_side_spawn.x == cur_block_x && volleyball_ball_right_side_spawn.y == cur_block_y)
-						{
-							second_bot_reward += ball_on_side_spawn_reward;
-							//printf("On spawn right\n");
-						}
-					}
 				}
 			}
-
-			first_bot_reward += reward;
-			second_bot_reward -= reward;
 
 			if(first_bot_reward > highest_reward_per_tick)
 				highest_reward_per_tick = first_bot_reward;
@@ -1417,10 +1217,10 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 				//std::cout << first_bot_name << "    " << second_bot_name << std::endl;
 				//printf("4");
 
-				memcpy_s(m_pServer->m_aClients[vBots[first_bot_id]->GetCID()].m_aName, 16, first_bot_name.c_str(), min((int)first_bot_name.length(), 16));
+				str_copy(m_pServer->m_aClients[vBots[first_bot_id]->GetCID()].m_aName, first_bot_name.c_str(), 16);
 				//printf("5");
 
-				memcpy_s(m_pServer->m_aClients[vBots[second_bot_id]->GetCID()].m_aName, 16, second_bot_name.c_str(), min((int)second_bot_name.length(), 16));
+				str_copy(m_pServer->m_aClients[vBots[second_bot_id]->GetCID()].m_aName, second_bot_name.c_str(), 16);
 				//printf("6\n");
 
 			}
@@ -1429,7 +1229,8 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 			second_bot_cumulative_reward += second_bot_reward;
 			model_manager->Reward(first_bot_reward / divide_reward_by, false, match_is_done);
 			model_manager->Reward(second_bot_reward / divide_reward_by, false, match_is_done);
-			vTeamTickCounter[team_id] += 1;
+			if(match_is_done)
+				RespawnTeam(team_id + 1);
 		}
 		bool is_full = false;
 
@@ -1448,8 +1249,8 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 			float avg_first_bot_reward = first_bot_cumulative_reward / (float)(count_teams);
 			float avg_second_bot_reward = second_bot_cumulative_reward / (float)(count_teams);
 			float avg_freeze_time = freeze_cumulative_time / ((float)(m_pServer->Tick() - last_update_tick) / (float)skip_tick) / (float)count_player_bots;
-			float avg_ball_abs_vel = cumulative_ball_abs_speed / ((float)(m_pServer->Tick() - last_update_tick) / (float)skip_tick);
-			float avg_ball_vel_x = cumulative_ball_speed_x / ((float)(m_pServer->Tick() - last_update_tick) / (float)skip_tick);
+			float avg_ball_abs_vel = cumulative_ball_abs_speed / std::max(1, ball_samples);
+			float avg_ball_vel_x = cumulative_ball_speed_x / std::max(1, ball_samples);
 
 			if(demo_recorder->IsRecording() && IsTraining())
 			{
@@ -1465,20 +1266,42 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 			bool updated = false;
 			size_t count_episodes = model_manager->GetCountEpisodes();
 
-			float avg_first_bot_score = first_bot_cumulative_score / ((float)(count_episodes) / 2.f);
-			float avg_second_bot_score = second_bot_cumulative_score / ((float)(count_episodes) / 2.f);
-			float avg_ball_hits = cumulative_ball_hits / ((float)(count_episodes) / 2.f);
+			float avg_first_bot_score = first_bot_cumulative_score / std::max(1, completed_matches);
+			float avg_second_bot_score = second_bot_cumulative_score / std::max(1, completed_matches);
+			cumulative_ball_hits = static_cast<float>(engagement.HammerHits);
+			float avg_ball_hits = cumulative_ball_hits / std::max(1, completed_matches);
 
 			static size_t count_episodes_processed = 0;
-			static size_t count_every_update = 0;
+
 			bool cache_model = count_updated % cache_model_gap == 0 && model_manager->IsTraining();
+			// Rollout metrics describe the policy before this optimizer update.
+			auto save_snapshot = [&](const std::string &name) {
+				try
+				{
+					model_manager->Save("train\\" + dir_name + "\\models\\" + name);
+					return true;
+				}
+				catch(const std::exception &error)
+				{
+					dbg_msg("neuralnetwork", "Snapshot failed: %s", error.what());
+					return false;
+				}
+			};
+			// Select for constructive play instead of repeated hammer hits.
+			const float playScore = (engagement.CreditedGoals + 0.25f * engagement.Returns) /
+				static_cast<float>(std::max(1, completed_matches));
+			if(playScore > best_average && save_snapshot("best"))
+				best_average = playScore;
+			if(avg_freeze_time < last_saved * 0.9f && save_snapshot("early_stopping_" + to_string(avg_freeze_time)))
+				last_saved = avg_freeze_time;
+
 			auto start_time = std::chrono::high_resolution_clock::now();
 			model_manager->Update(avg_ball_hits, cache_model, updated,
 				stats);
 			now = std::chrono::high_resolution_clock::now();
 			cumulative_time_to_update += std::chrono::duration_cast<std::chrono::duration<float>>(now - start_time).count() * 1000.;
 			count_episodes_processed += count_episodes;
-			count_every_update += 1;
+
 			auto update_tick_delta = m_pServer->Tick() - last_update_tick;
 			last_update_tick = m_pServer->Tick();
 			// cout << "Time update: " << (float)(time_get_impl() - decide_time) / (float)time_freq() << endl;
@@ -1486,33 +1309,6 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 			{
 				count_updated += 1;
 				//rewards.clear();
-				if(last_saved - avg_freeze_time > last_saved * 0.1f && last_saved - avg_freeze_time > 25)
-				{
-					if(!m_pStorage->CpyFile(("train\\" + dir_name + "\\models\\last_model.pt").c_str(), ("train\\" + dir_name + "\\models\\early_stopping_" + to_string(avg_freeze_time) + "_model.pt").c_str(), false))
-					{
-						dbg_msg("neuralnetwork", "Failed to copy early stopped model");
-					}
-					if(!m_pStorage->CpyFile(("train\\" + dir_name + "\\models\\last_optimizer.pt").c_str(), ("train\\" + dir_name + "\\models\\early_stopping_" + to_string(avg_freeze_time) + "_optimizer.pt").c_str(), false))
-					{
-						dbg_msg("neuralnetwork", "Failed to copy early stopped optimizer");
-					}
-					//model_manager->Save("train\\" + dir_name + "\\models\\early_stopping_" + to_string(avg_dist));
-					last_saved = avg_freeze_time;
-				}
-
-				if(avg_ball_hits > best_average && model_manager->IsTraining())
-				{
-					best_average = avg_ball_hits;
-					if(!m_pStorage->CpyFile(("train\\" + dir_name + "\\models\\last_model.pt").c_str(), ("train\\" + dir_name + "\\models\\best_model.pt").c_str(), false))
-					{
-						dbg_msg("neuralnetwork", "Failed to copy best model");
-					}
-					if(!m_pStorage->CpyFile(("train\\" + dir_name + "\\models\\last_optimizer.pt").c_str(), ("train\\" + dir_name + "\\models\\best_optimizer.pt").c_str(), false))
-					{
-						dbg_msg("neuralnetwork", "Failed to copy best optimizer");
-					}
-				}
-
 				model_manager->Save("train\\" + dir_name + "\\models\\last");
 
 				stats_logger << count_episodes
@@ -1547,7 +1343,7 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 				       << "," << stats.avg_actor_activation_mean
 				       << "," << stats.avg_actor_activation_std
 				       << "," << model_manager->GetCurrentLearningRate()
-				       << "," << (float)time_get_impl() / (float)time_freq()
+				       << "," << (double)(time_get_impl() - training_start) / time_freq()
 				       << "," << (cumulative_time_to_decide / (float)update_tick_delta)
 				       << "," << (cumulative_time_to_tick / (float)update_tick_delta)
 				       << "," << (cumulative_time_rest / (float)update_tick_delta)
@@ -1579,6 +1375,10 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 				       << "," << stats.max_ratio
 				       // Approximate KL Divergence
 				       << "," << stats.approx_kl
+				       << "," << engagement.HookStarts
+				       << "," << engagement.FirstContacts
+				       << "," << engagement.Returns
+				       << "," << engagement.CreditedGoals
 				       << endl;
 				dbg_msg("neuralnetwork",\
 					"Avg. first/second bot score: %f/%f "\
@@ -1601,8 +1401,8 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 					ticks_per_second, \
 					stats.avg_training_loss, stats.avg_actor_loss, stats.avg_critic_loss, \
 					stats.avg_entropy, \
-					count_episodes, count_episodes_processed, \
-					count_every_update);
+					(int)count_episodes, (int)count_episodes_processed, \
+					count_updated);
 					
 				/*cout << "Avg. reward: " << avg_reward << " TPS: " << ticks_per_second << " Avg. Training Loss: " << avg_training_loss
 					    << " Dies: " << dies << " Episodes: " << count_episodes << "/" << count_episodes_processed << " Updates: " << count_every_update
@@ -1626,14 +1426,16 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 				= cumulative_time_normal \
 				= cumulative_time_to_cpu \
 				= cumulative_time_process_last \
-				= count_episodes_processed \
 				= current_bot_cumulative_score \
 				= old_bot_cumulative_score \
+				= completed_matches \
+				= ball_samples \
 				= count_episodes_with_old \
 				= count_ticks_with_current \
 				= count_ticks_with_old \
-				= count_every_update = 0;
+				= 0;
 			}
+			engagement = {};
 			respawn_all = true;
 			// cout << "Time to update: " << (float)(time_get_impl() - update_time) / (float)time_freq() << endl;
 			//printf("end\n");

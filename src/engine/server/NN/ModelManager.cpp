@@ -314,8 +314,8 @@ bool compare_by_modification_time(const fs::directory_entry &a, const fs::direct
 bool ModelManager::ResetBotMemory(int bot_id)
 {
 
-	h_lstm_states[0][bot_id].copy_(torch::zeros({h_lstm}, torch::kCUDA));
-	c_lstm_states[0][bot_id].copy_(torch::zeros({h_lstm}, torch::kCUDA));
+	h_lstm_states.select(1, bot_id).zero_();
+	c_lstm_states.select(1, bot_id).zero_();
 
 	return true;
 }
@@ -572,7 +572,7 @@ std::vector<ModelOutput> ModelManager::Decide(
 	double &time_process_last,
 	bool validating)
 {
-	cudaError_t err = cudaSuccess;
+	std::chrono::high_resolution_clock::time_point now;
 	auto measure_time = std::chrono::high_resolution_clock::now();
 
 	// Turn off gradient calculation
@@ -584,111 +584,78 @@ std::vector<ModelOutput> ModelManager::Decide(
 	torch::Tensor state_cpu = torch::from_blob(input_inputs.data(), {(long long)input_inputs.size(), sizeof(ModelInputInputs) / 4}, torch::kF32).to(precision);
 	auto state_gpu = state_cpu.to(device, true);
 
-	// Separate the inputs for old models and the current model
-	std::vector<torch::Tensor> old_states;
-	std::vector<torch::Tensor> current_states;
-	std::vector<size_t> old_indices; // To track the original indices of old model inputs
-	std::vector<size_t> current_indices; // To track the original indices of current model inputs
-	std::vector<torch::Tensor> old_batches;
-	//int graph_counter = 0;
-	//int graph_main_counter = 0;
-	//printf("C\n");
-	if(is_training && old_bots_indexes.size())
+	if(!is_training)
 	{
-		graph_input_tensors.copy_(state_gpu.index_select(0, input_to_model_id_tensor_old_indexes), true);
-		//printf("C2\n");
-		graph_h_input_tensors.copy_(h_lstm_states.index_select(1, input_to_model_id_tensor_old_indexes), true);
-		//printf("C3\n");
-		graph_c_input_tensors.copy_(c_lstm_states.index_select(1, input_to_model_id_tensor_old_indexes), true);
-	}
-	//printf("D\n");
-
-	graph_main_input_tensor.copy_(state_gpu.index_select(0, input_to_model_id_tensor_current_indexes), true);
-	graph_h_main_input_tensor.copy_(h_lstm_states.index_select(1, input_to_model_id_tensor_current_indexes), true);
-	graph_c_main_input_tensor.copy_(c_lstm_states.index_select(1, input_to_model_id_tensor_current_indexes), true);
-	//printf("RR\n");
-	for(size_t i = 0; i < input_inputs.size(); ++i)
-	{
-		if(!input_to_model_id.empty() && input_to_model_id[i] != -1)
-		{
-			/*graph_input_tensors[graph_counter].copy_(state_gpu[i].reshape({1, n_in}), true);
-			graph_h_input_tensors[graph_counter].copy_(h_lstm_states[0][i].reshape({lstm_layers, 1, h_lstm}), true);
-			graph_c_input_tensors[graph_counter].copy_(c_lstm_states[0][i].reshape({lstm_layers, 1, h_lstm}), true);*/
-			//old_states.push_back(state_gpu[i].reshape({1, n_in}));
-			old_indices.push_back(i); // Track the original index
-			//graph_counter += 1;
-		}
-		else
-		{
-			/*graph_main_input_tensor[graph_main_counter].copy_(state_gpu[i].reshape({n_in}), true);
-			graph_h_main_input_tensor[0][graph_main_counter].copy_(h_lstm_states[0][i], true);
-			graph_c_main_input_tensor[0][graph_main_counter].copy_(c_lstm_states[0][i], true);*/
-			//current_states.push_back(state_gpu[i].reshape({1, n_in}));
-			current_indices.push_back(i); // Track the original index
-			//graph_main_counter += 1;
-		}
-	}
-
-	h_lstm_states_saved.copy_(h_lstm_states);
-	c_lstm_states_saved.copy_(c_lstm_states);
-
-	auto now = std::chrono::high_resolution_clock::now();
-	time_pre_forward = std::chrono::duration<double>(now - measure_time).count() * 1000.;
-
-	measure_time = std::chrono::high_resolution_clock::now();
-	//printf("A\n");
-	if(!graph_recorded && warmup_index >= 3)
-	{
-		torch::StreamGuard stream_guard{graph_stream};
-		graph.capture_begin();
-
-		auto main_output = ac_work->actor_forward(graph_main_input_tensor, graph_h_main_input_tensor, graph_c_main_input_tensor);
-		graph_main_output_tensor.copy_(std::get<0>(main_output), true);
-		graph_h_main_output_tensor.copy_(std::get<1>(main_output), true);
-		graph_c_main_output_tensor.copy_(std::get<2>(main_output), true);
-
-		for(int i = 0; i < old_bots_indexes.size(); ++i)
-		{
-			int model_id = input_to_model_id[old_indices[i]]; // get the model id for this input
-			auto av_old = old_ac[model_id]->actor_forward(
-				graph_input_tensors[i].reshape({1, ac_work->n_in}),
-				graph_h_input_tensors[0][i].reshape({lstm_layers, 1, h_lstm}),
-				graph_c_input_tensors[0][i].reshape({lstm_layers, 1, h_lstm}));
-			graph_output_tensors[i].copy_(std::get<0>(av_old).reshape({ac_work->n_out}), true); // store the result for this old model
-			graph_h_output_tensors[0][i].copy_(std::get<1>(av_old).reshape({h_lstm}), true);
-			graph_c_output_tensors[0][i].copy_(std::get<2>(av_old).reshape({h_lstm}), true);
-		}
-
-		graph.capture_end();
-		graph_recorded = true;
-	}
-	else if(!graph_recorded && warmup_index < 3)
-	{
-		//printf("RR1\n");
-		auto main_output = ac_work->actor_forward(graph_main_input_tensor, graph_h_main_input_tensor, graph_c_main_input_tensor);
-		graph_main_output_tensor.copy_(std::get<0>(main_output), true);
-		graph_h_main_output_tensor.copy_(std::get<1>(main_output), true);
-		graph_c_main_output_tensor.copy_(std::get<2>(main_output), true);
-		//printf("RR1.2\n");
-		for(int i = 0; i < old_bots_indexes.size(); ++i)
-		{
-			int model_id = input_to_model_id[old_indices[i]]; // get the model id for this input
-			auto av_old = old_ac[model_id]->actor_forward(
-				graph_input_tensors[i].reshape({1, ac_work->n_in}),
-				graph_h_input_tensors[0][i].reshape({lstm_layers, 1, h_lstm}),
-				graph_c_input_tensors[0][i].reshape({lstm_layers, 1, h_lstm}));
-			//printf("RR2.2\n");
-			graph_output_tensors[i].copy_(std::get<0>(av_old).reshape({ac_work->n_out}), true); // store the result for this old model
-			//printf("RR2.3\n");
-			graph_h_output_tensors[0][i].copy_(std::get<1>(av_old).reshape({h_lstm}), true);
-			//printf("RR2.4\n");
-			graph_c_output_tensors[0][i].copy_(std::get<2>(av_old).reshape({h_lstm}), true);
-		}
-		warmup_index += 1;
+		TORCH_CHECK(input_inputs.size() <= count_bots, "Too many active volleyball bots");
+		input_to_model_id_tensor_current_indexes = torch::arange((int64_t)input_inputs.size(), torch::kCUDA);
+		graph_main_input_tensor = state_gpu;
+		graph_h_main_input_tensor = h_lstm_states.narrow(1, 0, input_inputs.size()).contiguous();
+		graph_c_main_input_tensor = c_lstm_states.narrow(1, 0, input_inputs.size()).contiguous();
+		auto [logits, h, c] = ac_work->actor_forward(state_gpu, graph_h_main_input_tensor, graph_c_main_input_tensor);
+		graph_main_output_tensor = logits;
+		graph_h_main_output_tensor = h;
+		graph_c_main_output_tensor = c;
 	}
 	else
 	{
-		graph.replay();
+		if(!old_bots_indexes.empty())
+		{
+			graph_input_tensors.copy_(state_gpu.index_select(0, input_to_model_id_tensor_old_indexes), true);
+			//printf("C2\n");
+			graph_h_input_tensors.copy_(h_lstm_states.index_select(1, input_to_model_id_tensor_old_indexes), true);
+			//printf("C3\n");
+			graph_c_input_tensors.copy_(c_lstm_states.index_select(1, input_to_model_id_tensor_old_indexes), true);
+		}
+		//printf("D\n");
+
+		graph_main_input_tensor.copy_(state_gpu.index_select(0, input_to_model_id_tensor_current_indexes), true);
+		graph_h_main_input_tensor.copy_(h_lstm_states.index_select(1, input_to_model_id_tensor_current_indexes), true);
+		graph_c_main_input_tensor.copy_(c_lstm_states.index_select(1, input_to_model_id_tensor_current_indexes), true);
+		//printf("RR\n");
+		h_lstm_states_saved = h_lstm_states.clone();
+		c_lstm_states_saved = c_lstm_states.clone();
+
+		now = std::chrono::high_resolution_clock::now();
+		time_pre_forward = std::chrono::duration<double>(now - measure_time).count() * 1000.;
+
+		measure_time = std::chrono::high_resolution_clock::now();
+		//printf("A\n");
+		auto forward = [&]() {
+			auto main_output = ac_work->actor_forward(graph_main_input_tensor, graph_h_main_input_tensor, graph_c_main_input_tensor);
+			graph_main_output_tensor.copy_(std::get<0>(main_output), true);
+			graph_h_main_output_tensor.copy_(std::get<1>(main_output), true);
+			graph_c_main_output_tensor.copy_(std::get<2>(main_output), true);
+
+			for(int i = 0; i < old_bots_indexes.size(); ++i)
+			{
+				int model_id = input_to_model_id[old_bots_indexes[i]]; // get the model id for this input
+				auto av_old = old_ac[model_id]->actor_forward(
+					graph_input_tensors[i].reshape({1, ac_work->n_in}),
+					graph_h_input_tensors[0][i].reshape({lstm_layers, 1, h_lstm}),
+					graph_c_input_tensors[0][i].reshape({lstm_layers, 1, h_lstm}));
+				graph_output_tensors[i].copy_(std::get<0>(av_old).reshape({ac_work->n_out}), true); // store the result for this old model
+				graph_h_output_tensors[0][i].copy_(std::get<1>(av_old).reshape({h_lstm}), true);
+				graph_c_output_tensors[0][i].copy_(std::get<2>(av_old).reshape({h_lstm}), true);
+			}
+		};
+		if(warmup_index < 3)
+		{
+			forward();
+			++warmup_index;
+		}
+		else
+		{
+			if(!graph_recorded)
+			{
+				torch::StreamGuard stream_guard{graph_stream};
+				graph.capture_begin();
+				forward();
+				graph.capture_end();
+				graph_recorded = true;
+			}
+			// Capture records operations. Execute them for the current observation as well.
+			graph.replay();
+		}
 	}
 	//printf("WEWE\n");
 	now = std::chrono::high_resolution_clock::now();
@@ -701,7 +668,7 @@ std::vector<ModelOutput> ModelManager::Decide(
 		old_current_sampled = process_old_model_batch(graph_output_tensors);
 	}
 
-	av_current_sampled = process_main_network(graph_main_output_tensor);
+	av_current_sampled = process_main_network(graph_main_output_tensor, validating);
 
 	now = std::chrono::high_resolution_clock::now();
 	time_normal = std::chrono::duration<double>(now - measure_time).count() * 1000.;
@@ -852,7 +819,7 @@ void ModelManager::SaveReplays(bool& is_full)
 		catch(const std::exception &e)
 		{
 			std::cout << "PPO::save_replay crashed with reason: " << e.what() << std::endl;
-			system("PAUSE");
+			throw;
 		}
 		
 	}
@@ -860,6 +827,7 @@ void ModelManager::SaveReplays(bool& is_full)
 	states.clear();
 	actions.clear();
 	rewards.clear();
+	accumulation_resets.clear();
 	dones.clear();
 	
 	log_probs.clear();
@@ -937,10 +905,6 @@ void ModelManager::Update(double avg_reward, bool cache_model, bool &updated,
 
 	if(cache_model)
 	{
-		ActorCritic old_model;
-		old_model->Initialize(n_in, n_out, h_start, h_lstm, lstm_layers, std_dev);
-		old_model->copy_from(ac_update.get());
-		old_model->eval();
 		std::string file_name = to_string(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
 		torch::save(ac_update, train_folder + "\\models\\previous\\" + file_name + "_model.pt");
 	}
@@ -971,6 +935,8 @@ void ModelManager::Update(double avg_reward, bool cache_model, bool &updated,
 		ReassignOldModels();
 	}
 
+	if(old_ac.empty())
+		ResetCUDAGraph();
 	ResetAllBotsMemory();
 
 	//int botes = count_bots - old_bots_indexes.size();

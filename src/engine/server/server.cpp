@@ -1152,6 +1152,7 @@ int CServer::DelClientCallback(int ClientID, const char *pReason, void *pUser)
 	str_format(aBuf, sizeof(aBuf), "client dropped. cid=%d addr=<{%s}> reason='%s'", ClientID, aAddrStr, pReason);
 	pThis->Console()->Print(IConsole::OUTPUT_LEVEL_ADDINFO, "server", aBuf);
 
+	pThis->NeuralNetwork()->EndFight(ClientID);
 	// notify the mod about the drop
 	if(pThis->m_aClients[ClientID].m_State >= CClient::STATE_READY)
 		pThis->GameServer()->OnClientDrop(ClientID, pReason);
@@ -2674,8 +2675,17 @@ int CServer::Run()
 			if(m_MapReload || m_CurrentGameTick >= 0x6FFFFFFF) // force reload to make sure the ticks stay within a valid range
 			{
 				// load map
-				if(LoadMap(Config()->m_SvMap))
+				if(NeuralNetwork()->IsTraining())
 				{
+					m_MapReload = false;
+					str_copy(Config()->m_SvMap, m_aCurrentMap);
+					dbg_msg("neuralnetwork", "Restart training to load a different volleyball map");
+					if(m_CurrentGameTick >= 0x6FFFFFFF)
+						m_RunServer = STOPPING;
+				}
+				else if(LoadMap(Config()->m_SvMap))
+				{
+					NeuralNetwork()->BeforeMapChange();
 					// new map loaded
 
 					// ask the game to for the data it wants to persist past a map change
@@ -2706,6 +2716,7 @@ int CServer::Run()
 					m_ServerInfoFirstRequest = 0;
 					Kernel()->ReregisterInterface(GameServer());
 					GameServer()->OnInit();
+					NeuralNetwork()->AfterMapChange();
 					if(ErrorShutdown())
 					{
 						break;

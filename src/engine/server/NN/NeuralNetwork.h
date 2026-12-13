@@ -10,38 +10,12 @@
 #include <fstream>
 #include <deque>
 
+#include "VolleyballRewards.h"
+
 struct CharacterState
 {
-	int m_FreezeTime;
-	// When the bot hooked the ball last time
-	int m_LastTickTouchedBall;
-	// When the bot hooked the ball last time since scored a goal
-	int m_LastTickTouchedBallSinceScored;
-
-	CharacterState()
-	{
-		this->m_FreezeTime = 0;
-		this->m_LastTickTouchedBall = -1000;
-		this->m_LastTickTouchedBallSinceScored = -1000;
-	}
-
-	void ScoredGoal()
-	{
-		this->m_LastTickTouchedBallSinceScored = -1000;
-	}
-
-	void TouchedBall(int tick)
-	{
-		this->m_LastTickTouchedBall = tick;
-		this->m_LastTickTouchedBallSinceScored = tick;
-	}
-
-	void Reset()
-	{
-		this->m_FreezeTime = 0;
-		this->m_LastTickTouchedBall = -1000;
-		this->m_LastTickTouchedBallSinceScored = -1000;
-	}
+	int m_FreezeTime = 0;
+	bool m_Interrupted = false;
 };
 
 class CNeuralNetwork : public IInterface
@@ -71,8 +45,10 @@ class CNeuralNetwork : public IInterface
 	int count_teams;
 	int count_player_bots;
 	std::vector<CPlayer *> vBots;
+	struct Fight { int human, opponent, ball; };
+	std::vector<Fight> fights;
+	void RemoveBot(int id);
 	//std::vector<vec2> vBotLastPos;
-	std::vector<vec2> vBallLastPos;
 	std::vector<CharacterState> vLastCharacterState;
 	std::vector<float> vBotRewards;
 	//std::vector<float> vBotLastVel;
@@ -82,10 +58,7 @@ class CNeuralNetwork : public IInterface
 	std::vector<ModelInputInputs> vInputInputs;
 	std::vector<ModelOutput> vOutputs;
 	std::vector<int> vTeamTickCounter;
-	// Who last touched
-	std::vector<int> vLastTouchedBall;
-	// Who controls the ball
-	std::vector<int> vBallControl;
+	std::vector<Volleyball::Rally> m_Rallies;
 
 	// First is distance, second is tick
 	//std::vector<std::pair<int, int>> vBotBestDistance;
@@ -131,7 +104,11 @@ public:
 	bool IsTraining();
 
 	void RespawnTeam(int team);
-	void StartFight(CPlayer* player, bool right_side);
+	bool CanStartFight(int id) const;
+	void StartFight(CPlayer *player, bool right_side, int team);
+	void EndFight(int id);
+	void BeforeMapChange();
+	void AfterMapChange();
 
 	bool IsSwitchEnabled(int Number, int Team);
 	void ChangeSwitchState(int Number, int Team, bool state);
