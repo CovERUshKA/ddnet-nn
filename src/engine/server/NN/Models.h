@@ -435,7 +435,18 @@ struct ActorCriticImpl : public torch::nn::Module
 		    torch::log(1.0 - probs));
     }
 
-    auto log_prob(torch::Tensor logits, torch::Tensor sampled) -> torch::Tensor
+    static constexpr int GrabbedColumn = 10;
+
+    // Use the pre-decision observation and recorded buttons, including misses.
+    // Keep flying hooks (teleport redirection) and all hammer presses active.
+    static torch::Tensor AimActive(const torch::Tensor &sampled, const torch::Tensor &grabbed)
+    {
+        auto hook = sampled.slice(1, 3, 4) > 0;
+        auto hammer = sampled.slice(1, 4, 5) > 0;
+        return hammer | (hook & (grabbed == 0));
+    }
+
+    auto log_prob(torch::Tensor logits, torch::Tensor sampled, const torch::Tensor &aimActive) -> torch::Tensor
     {
 	    auto log_probs = torch::zeros({(int)sampled.size(0), 5}, sampled.device());
 
@@ -445,7 +456,8 @@ struct ActorCriticImpl : public torch::nn::Module
 
         // Logarithmic probability of taken action, given the current distribution.
 	    torch::Tensor var = (log_std_ + log_std_).exp();
-	    log_probs.slice(1, 0, 2) += -((_action - mu_) * (_action - mu_)) / (2 * var) - log_std_ - log(sqrt(2 * M_PI));
+	    auto aimLogProb = -((_action - mu_) * (_action - mu_)) / (2 * var) - log_std_ - log(sqrt(2 * M_PI));
+		log_probs.slice(1, 0, 2) += aimLogProb.masked_fill(~aimActive, 0);
 		log_probs.slice(1, 2, 3) += log_prob_categorical_batch(logits.slice(1, 2, 5), sampled.slice(1, 2, 3));
 		log_probs.slice(1, 3, 4) += log_prob_bernoulli_batch(logits.slice(1, 5, 6), sampled.slice(1, 3, 4));
 		log_probs.slice(1, 4, 5) += log_prob_bernoulli_batch(logits.slice(1, 6, 7), sampled.slice(1, 4, 5));

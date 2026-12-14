@@ -743,6 +743,9 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 	torch::Tensor approx_kl_tensor = torch::zeros({}, torch::kCUDA);
 
 	auto saved_size = replay_buffer->size();
+	auto activeRows = torch::zeros({}, torch::kCUDA);
+	auto clippedRows = torch::zeros({}, torch::kCUDA);
+	int64_t processedRows = 0;
 	size_t count_updates = 0;
 	int count_mini_batches_processed = 0;
 
@@ -822,26 +825,14 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 				//torch::Tensor entropy = ac->entropy(action).mean();
 				//std::cout << action.slice(0, 0, 10) << std::endl;
 
-				auto angle_entropy = ac->entropy_gaussian() / (1.42 * 2); // 1.42 * 2
-				//std::cout << angle_entropy.sizes() << std::endl;
+				// Joint entropy in nats before the sampled aim vector is normalized.
+				// The scalar X/Y term broadcasts over valid rows and retains both gradients.
+				auto angle_entropy = ac->entropy_gaussian();
+				auto hook_entropy = ac->entropy_bernoulli(torch::sigmoid(action.slice(1, 5, 6))).squeeze(-1);
+				auto hammer_entropy = ac->entropy_bernoulli(torch::sigmoid(action.slice(1, 6, 7))).squeeze(-1);
+				auto direction_entropy = ac->entropy_categorical(torch::softmax(action.slice(1, 2, 5), 1));
 
-
-				auto probs = torch::sigmoid(action.slice(1, 5, 6)); // Shape [batch_size, 1]
-				auto hook_entropy = ac->entropy_bernoulli(probs) / log(2); // log(2)
-				probs = torch::sigmoid(action.slice(1, 6, 7)); // Shape [batch_size, 1]
-				auto hammer_entropy = ac->entropy_bernoulli(probs) / log(2); // log(2)
-
-				probs = torch::softmax(action.slice(1, 2, 5), 1); // Shape [batch_size, 3]
-				auto direction_entropy = ac->entropy_categorical(probs) / log(3); // log(3)
-
-				hook_entropy = hook_entropy.squeeze(-1); // Convert from [batch_size, 1] to [batch_size]
-				hammer_entropy = hammer_entropy.squeeze(-1);
-
-				//max_entropy_tensor = angle_entropy.max();
-				//median_entropy_tensor = angle_entropy.median();
-				//mode_entropy_tensor = angle_entropy.mode(0);
-
-				torch::Tensor _entropy = hook_entropy + 0.5 * hammer_entropy + direction_entropy;
+				torch::Tensor _entropy = angle_entropy + hook_entropy + hammer_entropy + direction_entropy;
 				torch::Tensor entropy = _entropy.mean();
 
 				//printf("calculated\n");
@@ -850,7 +841,10 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 
 				//std::cout << entropy << std::endl;
 				// printf("UPDATING1.3\n");
-				torch::Tensor new_log_prob = ac->log_prob(action, cpy_act);
+				// Align the original observation with unpadded actions after sequence shuffling.
+				auto grabbed = cpy_sta.select(2, ActorCriticImpl::GrabbedColumn).reshape({-1, 1}).index_select(0, valid_rows);
+				auto aimActive = ActorCriticImpl::AimActive(cpy_act, grabbed);
+				torch::Tensor new_log_prob = ac->log_prob(action, cpy_act, aimActive);
 				//printf("calculated\n");
 				//Sleep(6000);
 				// printf("UPDATING1.4\n");
@@ -964,6 +958,9 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 					auto approx_kl = (ratio - 1 - (new_log_prob - old_log_prob)).mean();
 					//std::cout << approx_kl << std::endl;
 					approx_kl_tensor += approx_kl;
+					activeRows += aimActive.sum(torch::kFloat32);
+					clippedRows += ((ratio - 1).abs() > clip_param).sum(torch::kFloat32);
+					processedRows += ratio.numel();
 				}
 
 				count_updates += 1;
@@ -1015,6 +1012,8 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 
 	// Approximate KL Divergence
 	//std::cout << approx_kl_tensor.item<double>() << std::endl;
+	stats.aim_active_pct = 100.0 * activeRows.item<double>() / processedRows;
+	stats.clip_pct = 100.0 * clippedRows.item<double>() / processedRows;
 	stats.approx_kl = approx_kl_tensor.item<double>() / count_updates;
 
 	//std::cout << "Max entropy: " << max_entropy_tensor << std::endl;

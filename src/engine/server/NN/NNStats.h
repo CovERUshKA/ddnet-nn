@@ -45,4 +45,6 @@ struct NNStats
 
 	// Approximate KL Divergence
 	double approx_kl;
+	double aim_active_pct;
+	double clip_pct;
 };

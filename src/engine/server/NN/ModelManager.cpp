@@ -25,6 +25,7 @@ namespace fs = std::filesystem;
 
 static_assert(sizeof(ModelInputInputs) == 60 * sizeof(float));
 static_assert(offsetof(ModelInputInputs, ball_direction) == 40 * sizeof(float));
+static_assert(offsetof(ModelInputInputs, bot_is_grabbed) == ActorCriticImpl::GrabbedColumn * sizeof(float));
 int64_t n_in = sizeof(ModelInputInputs) / sizeof(float);
 int64_t n_out = 7;
 int64_t h_start = 1024; // 1024 256
@@ -698,7 +699,11 @@ std::vector<ModelOutput> ModelManager::Decide(
 			const auto evalRows = std::min<int64_t>(2 * EvaluationCourts, logits.size(0));
 			graph_actions.narrow(0, 0, evalRows).copy_(process_old_model_batch(logits.narrow(0, 0, evalRows)));
 			if(!validating)
-				graph_log_probs.index_copy_(0, input_to_model_id_tensor_current_indexes, ac_work->log_prob(logits, sampled));
+			{
+				constexpr int col = ActorCriticImpl::GrabbedColumn;
+				auto aimActive = ActorCriticImpl::AimActive(sampled, graph_main_input_tensor.narrow(1, col, 1));
+				graph_log_probs.index_copy_(0, input_to_model_id_tensor_current_indexes, ac_work->log_prob(logits, sampled, aimActive));
+			}
 			h_lstm_states.index_copy_(1, input_to_model_id_tensor_current_indexes, h);
 			c_lstm_states.index_copy_(1, input_to_model_id_tensor_current_indexes, c);
 			for(size_t i = 0; i < old_bots_indexes.size(); ++i)

@@ -726,6 +726,7 @@ void CNeuralNetwork::OnInit()
 				"Eval trials", "Eval decisions", "Eval goals", "Eval conceded", "Eval contacts", "Eval returns", "Eval score",
 				"Aim std X", "Aim std Y", "Anchor step", "League Elo", "League wins", "League draws", "League losses",
 				"Anchor Elo", "Anchor wins", "Anchor draws", "Anchor losses", "League model",
+				"Aim active pct", "PPO clip pct", "League timeouts",
 			};
 		}
 		catch(const std::exception &e)
@@ -1781,7 +1782,10 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 					             << "," << m_Benchmark.Wins << "," << m_Benchmark.Draws << "," << m_Benchmark.Losses;
 				else
 					stats_logger << ",,,,,";
-				stats_logger << ",,,,," << leagueFile << s_History.Padding << endl;
+				stats_logger << ",,,,," << leagueFile << "," << stats.aim_active_pct << "," << stats.clip_pct << ",";
+				if(!historical && m_Benchmark.Complete())
+					stats_logger << m_Benchmark.Timeouts;
+				stats_logger << s_History.Padding << endl;
 				dbg_msg("neuralnetwork",\
 					"Avg. first/second bot score: %f/%f "\
 					"Avg. freeze time: %.2f "\

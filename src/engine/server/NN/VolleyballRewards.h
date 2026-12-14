@@ -27,7 +27,7 @@ struct Benchmark : Results
 {
 	static constexpr int Courts = 6, Blocks = 4, PerBlock = 4, Rounds = Blocks * PerBlock;
 	static constexpr int Duration = 120, Interval = 10;
-	int Round = -1, Elapsed = 0;
+	int Round = -1, Elapsed = 0, Timeouts = 0;
 	bool Done[Courts] = {};
 	bool Invalid = false;
 	Results Scores[Blocks] = {};
@@ -36,7 +36,13 @@ struct Benchmark : Results
 	bool Active() const { return Round >= 0 && Round < Rounds; }
 	bool Complete() const { return !Invalid && Games() == Courts * Rounds; }
 	int Block() const { return Round / PerBlock; }
-	int Opening(int court) const { return Round * (Courts / 2) + court / 2; }
+	// Each opponent faces the same four rounds, covering both sides at shallow and deep starts.
+	int Opening(int court) const
+	{
+		const int round = Round % PerBlock;
+		const int depth = round < 2 ? 0 : 7;
+		return (2 * depth + round % 2) * (Courts / 2) + court / 2;
+	}
 	void Observe(int court, int goal, bool ended)
 	{
 		if(!Active() || Done[court] || (!goal && !ended && Elapsed + 1 < Duration))
@@ -47,6 +53,8 @@ struct Benchmark : Results
 		{
 			++Draws;
 			++score.Draws;
+			if(!ended)
+				++Timeouts;
 		}
 		else if(goal == 2 - court % 2)
 		{
