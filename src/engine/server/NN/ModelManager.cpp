@@ -25,7 +25,6 @@ namespace fs = std::filesystem;
 
 static_assert(sizeof(ModelInputInputs) == 60 * sizeof(float));
 static_assert(offsetof(ModelInputInputs, ball_direction) == 40 * sizeof(float));
-static_assert(offsetof(ModelInputInputs, bot_is_grabbed) == ActorCriticImpl::GrabbedColumn * sizeof(float));
 int64_t n_in = sizeof(ModelInputInputs) / sizeof(float);
 int64_t n_out = 7;
 int64_t h_start = 1024; // 1024 256
@@ -75,7 +74,7 @@ bool graph_recorded = false;
 bool graph_enabled = true;
 bool graph_validating = false;
 torch::Tensor graph_uniform, graph_std, graph_actions, graph_log_probs;
-torch::Tensor pinned_observations, pinned_actions;
+torch::Tensor pinned_observations, pinned_actions, pinned_aim_used;
 
 // Tested CUDA Graphs and it produced numerical instability with XMP profile turned on. Turn XMP profile off and make sure the system is stable.
 // Graph old model tensors
@@ -176,10 +175,11 @@ void ModelManager::ResetCUDAGraph()
 		graph_uniform = torch::empty({current_models_count, 7}, torch::kCUDA);
 		graph_std = ac_update->log_std_.detach().exp().to(device);
 		graph_actions = torch::empty({count_bots, 5}, torch::kCUDA);
-		graph_log_probs = torch::zeros({count_bots, 1}, torch::kCUDA);
+		graph_log_probs = torch::zeros({count_bots, 2}, torch::kCUDA);
 		auto pinned = torch::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32).pinned_memory(true);
 		pinned_observations = torch::empty({count_bots, n_in}, pinned);
 		pinned_actions = torch::empty({count_bots, 5}, pinned);
+		pinned_aim_used = torch::empty({count_bots, 1}, pinned);
 	}
 }
 
@@ -699,11 +699,7 @@ std::vector<ModelOutput> ModelManager::Decide(
 			const auto evalRows = std::min<int64_t>(2 * EvaluationCourts, logits.size(0));
 			graph_actions.narrow(0, 0, evalRows).copy_(process_old_model_batch(logits.narrow(0, 0, evalRows)));
 			if(!validating)
-			{
-				constexpr int col = ActorCriticImpl::GrabbedColumn;
-				auto aimActive = ActorCriticImpl::AimActive(sampled, graph_main_input_tensor.narrow(1, col, 1));
-				graph_log_probs.index_copy_(0, input_to_model_id_tensor_current_indexes, ac_work->log_prob(logits, sampled, aimActive));
-			}
+				graph_log_probs.index_copy_(0, input_to_model_id_tensor_current_indexes, ac_work->LogProbParts(logits, sampled));
 			h_lstm_states.index_copy_(1, input_to_model_id_tensor_current_indexes, h);
 			c_lstm_states.index_copy_(1, input_to_model_id_tensor_current_indexes, c);
 			for(size_t i = 0; i < old_bots_indexes.size(); ++i)
@@ -789,13 +785,16 @@ std::vector<ModelOutput> ModelManager::Decide(
 	return outputs;
 }
 
-void ModelManager::Reward(float reward, bool reset_accumulation, bool done)
+void ModelManager::Reward(float reward, bool reset_accumulation, bool done, bool aimUsed)
 {
 	//float don = (float)done;
 	if(!ac_work->is_training())
 	{
 		return;
 	}
+	// Decide synchronizes the previous pinned transfers before the next decision.
+	TORCH_CHECK(rewards.size() < static_cast<size_t>(count_bots), "Too many bot rewards");
+	pinned_aim_used.data_ptr<float>()[rewards.size()] = aimUsed ? 1.f : 0.f;
 	rewards.push_back(reward);
 	accumulation_resets.push_back(reset_accumulation);
 	dones.push_back(done);
@@ -858,7 +857,12 @@ void ModelManager::SaveReplays(bool& is_full)
 			//std::cout << actions[0].sizes() << std::endl;
 			//std::cout << log_probs[0].sizes() << std::endl;
 
-			PPO::save_replay(states[0], actions[0], log_probs[0], h_lstm_states_saved, c_lstm_states_saved, rewards, accumulation_resets, dones, mask, is_full);
+			TORCH_CHECK(rewards.size() == static_cast<size_t>(count_bots), "Incomplete bot rewards");
+			auto used = pinned_aim_used.to(device, true);
+			auto oldLogProb = ActorCriticImpl::MaskedLogProb(log_probs[0], used > 0);
+			// Pack both columns together so episode filtering and LSTM shuffling preserve alignment.
+			auto policyRecord = torch::cat({oldLogProb, used}, 1);
+			PPO::save_replay(states[0], actions[0], policyRecord, h_lstm_states_saved, c_lstm_states_saved, rewards, accumulation_resets, dones, mask, is_full);
 			//printf("7\n");
 
 		}

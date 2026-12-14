@@ -1289,6 +1289,9 @@ void CNeuralNetwork::PreOnClientPredictedInput()
 	{
 		auto bot = vBots[i];
 
+		// The server increments its tick between Decide and this input callback.
+		if(IsTraining() && (m_pServer->Tick() - 1) % skip_tick == 0)
+			bot->m_AimUsedThisDecision = false;
 		bot->UpdatePlaytime();
 
 		if(!bot->GetCharacter() || bot->GetCharacter()->Core()->m_DeepFrozen || (IsTraining() && i % 3 == 2))
@@ -1443,8 +1446,8 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 			{
 				if(team_id < EvaluationCourts && m_Benchmark.Active() && !m_Benchmark.Done[team_id])
 					m_Benchmark.Invalid = true;
-				model_manager->Reward(0.f, false, true);
-				model_manager->Reward(0.f, false, true);
+				model_manager->Reward(0.f, false, true, vBots[first_bot_id]->m_AimUsedThisDecision);
+				model_manager->Reward(0.f, false, true, vBots[second_bot_id]->m_AimUsedThisDecision);
 				RespawnTeam(team_id + 1);
 				continue;
 			}
@@ -1546,8 +1549,8 @@ void CNeuralNetwork::PostTick(float time_to_tick)
 
 			first_bot_cumulative_reward += first_bot_reward;
 			second_bot_cumulative_reward += second_bot_reward;
-			model_manager->Reward(first_bot_reward / divide_reward_by, scored, match_is_done);
-			model_manager->Reward(second_bot_reward / divide_reward_by, scored, match_is_done);
+			model_manager->Reward(first_bot_reward / divide_reward_by, scored, match_is_done, vBots[first_bot_id]->m_AimUsedThisDecision);
+			model_manager->Reward(second_bot_reward / divide_reward_by, scored, match_is_done, vBots[second_bot_id]->m_AimUsedThisDecision);
 			if(match_is_done)
 				RespawnTeam(team_id + 1);
 		}

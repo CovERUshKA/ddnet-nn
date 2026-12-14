@@ -274,7 +274,7 @@ public:
 	void Init(CWorldCore *pWorld, CCollision *pCollision, CTeamsCore *pTeams = nullptr, std::map<int, std::vector<vec2>> *pTeleOuts = nullptr);
 	void Reset();
 	void TickDeferred();
-	void Tick(bool UseInput, bool DoDeferredTick = true);
+	void Tick(bool UseInput, bool DoDeferredTick = true, bool *pAimUsed = nullptr);
 	struct MapMovement
 	{
 		vec2 StartPos, StartVel, EndPos, EndVel;

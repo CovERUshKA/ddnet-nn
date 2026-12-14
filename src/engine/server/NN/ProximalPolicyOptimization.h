@@ -66,7 +66,7 @@ public:
 		this->seq_len = seq_len;
 		states = torch::empty({(long long)capacity, n_in}, torch::kCUDA);
 		actions = torch::empty({(long long)capacity, 5}, torch::kCUDA);
-		log_probs = torch::empty({(long long)capacity, 1}, torch::kCUDA);
+		log_probs = torch::empty({(long long)capacity, 2}, torch::kCUDA);
 		h_lstm = torch::empty({lstm_layers, (long long) capacity, h_lstm_size}, torch::kCUDA);
 		c_lstm = torch::empty({lstm_layers, (long long) capacity, h_lstm_size}, torch::kCUDA);
 		values = torch::empty({(long long)capacity, 1}, torch::kCUDA);
@@ -841,14 +841,9 @@ auto PPO::update(ActorCritic &ac, ActorCritic &ac_work,
 
 				//std::cout << entropy << std::endl;
 				// printf("UPDATING1.3\n");
-				// Align the original observation with unpadded actions after sequence shuffling.
-				auto grabbed = cpy_sta.select(2, ActorCriticImpl::GrabbedColumn).reshape({-1, 1}).index_select(0, valid_rows);
-				auto aimActive = ActorCriticImpl::AimActive(cpy_act, grabbed);
-				torch::Tensor new_log_prob = ac->log_prob(action, cpy_act, aimActive);
-				//printf("calculated\n");
-				//Sleep(6000);
-				// printf("UPDATING1.4\n");
-				torch::Tensor old_log_prob = cpy_log;
+				auto aimActive = cpy_log.narrow(1, 1, 1) > 0;
+				auto old_log_prob = cpy_log.narrow(1, 0, 1);
+				auto new_log_prob = ActorCriticImpl::MaskedLogProb(ac->LogProbParts(action, cpy_act), aimActive);
 				//std::cout << "Begin" << std::endl;
 				//std::cout << new_log_prob.slice(0, 0, 10) << std::endl;
 				//std::cout << old_log_prob.slice(0, 0, 10) << std::endl;

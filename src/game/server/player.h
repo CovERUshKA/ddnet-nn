@@ -148,6 +148,9 @@ private:
 	bool m_Halloween;
 
 public:
+	// Accumulate across physics ticks, even if the character dies before rollout storage.
+	bool m_AimUsedThisDecision = false;
+
 	enum
 	{
 		PAUSE_NONE = 0,

@@ -139,7 +139,7 @@ void CCharacterCore::Reset()
 	m_Input.m_TargetY = -1;
 }
 
-void CCharacterCore::Tick(bool UseInput, bool DoDeferredTick)
+void CCharacterCore::Tick(bool UseInput, bool DoDeferredTick, bool *pAimUsed)
 {
 	m_MoveRestrictions = m_pCollision->GetMoveRestrictions(UseInput ? IsSwitchActiveCb : 0, this, m_Pos);
 	m_TriggeredEvents = 0;
@@ -215,6 +215,8 @@ void CCharacterCore::Tick(bool UseInput, bool DoDeferredTick)
 			if(m_HookState == HOOK_IDLE)
 			{
 				m_HookState = HOOK_FLYING;
+				if(pAimUsed)
+					*pAimUsed = true;
 				m_HookPos = m_Pos + TargetDirection * PhysicalSize() * 1.5f;
 				m_HookDir = TargetDirection;
 				SetHookedPlayer(-1);
@@ -341,6 +343,8 @@ void CCharacterCore::Tick(bool UseInput, bool DoDeferredTick)
 
 				m_NewHook = true;
 				int RandomOut = m_pWorld->RandomOr0((*m_pTeleOuts)[teleNr - 1].size());
+				if(pAimUsed)
+					*pAimUsed = true;
 				m_HookPos = (*m_pTeleOuts)[teleNr - 1][RandomOut] + TargetDirection * PhysicalSize() * 1.5f;
 				m_HookDir = TargetDirection;
 				m_HookTeleBase = m_HookPos;

@@ -447,6 +447,9 @@ void CCharacter::FireWeapon()
 		if(m_Core.m_HammerHitDisabled)
 			break;
 
+		// Record the direction-dependent query before learning its outcome.
+		m_pPlayer->m_AimUsedThisDecision = true;
+
 		CEntity *apEnts[MAX_CLIENTS];
 		int Hits = 0;
 		int Num = GameServer()->m_World.FindEntities(ProjStartPos, GetProximityRadius() * 0.5f, apEnts,
@@ -752,7 +755,7 @@ void CCharacter::PreTick()
 	Antibot()->OnCharacterTick(m_pPlayer->GetCID());
 
 	m_Core.m_Input = m_Input;
-	m_Core.Tick(true, !g_Config.m_SvNoWeakHook);
+	m_Core.Tick(true, !g_Config.m_SvNoWeakHook, &m_pPlayer->m_AimUsedThisDecision);
 }
 
 void CCharacter::Tick()

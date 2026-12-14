@@ -150,7 +150,7 @@ struct ModelManager
 		bool validating = false);
 	//std::vector<ModelOutput> Decide(std::vector<ModelInput> &input);
 
-	void Reward(float reward, bool reset_accumulation, bool done);
+	void Reward(float reward, bool reset_accumulation, bool done, bool aimUsed = false);
 	void SaveReplays(bool &is_full);
 	void ErasePlayerReplays(int id);
 
