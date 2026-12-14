@@ -103,8 +103,12 @@ struct ActorCriticImpl : public torch::nn::Module
 	// The same ball-relative mean must be used for sampling and recurrent replay.
 	torch::Tensor Policy(torch::Tensor feature, torch::Tensor observation)
 	{
-		auto raw = ForwardHead(actor_network, feature);
-		auto bearing = observation.reshape({-1, n_in}).slice(1, 40, 42);
+		return AddBearing(ForwardHead(actor_network, feature), observation);
+	}
+
+	static torch::Tensor AddBearing(const torch::Tensor &raw, const torch::Tensor &observation)
+	{
+		auto bearing = observation.reshape({-1, observation.size(-1)}).slice(1, 40, 42);
 		return torch::cat({raw.slice(1, 0, 2) + 0.85 * bearing, raw.slice(1, 2)}, 1);
 	}
 
@@ -458,3 +462,76 @@ struct ActorCriticImpl : public torch::nn::Module
 };
 
 TORCH_MODULE(ActorCritic);
+
+// Each historical bot has its own fixed policy and recurrent state. Pack the
+// selected weights once per assignment so a layer takes one batched GPU call.
+struct OpponentBatch
+{
+	struct Layer
+	{
+		torch::Tensor Weight, Bias;
+
+		torch::Tensor Apply(const torch::Tensor &x) const
+		{
+			return torch::baddbmm(Bias, Weight, x.unsqueeze(2)).squeeze(2);
+		}
+	};
+
+	Layer Input, Hidden;
+	std::vector<Layer> Head;
+
+	void Pack(const std::vector<ActorCritic> &bots, torch::Device target)
+	{
+		torch::NoGradGuard guard;
+		std::vector<torch::Tensor> weights, biases;
+		auto pack = [&]() {
+			Layer layer{torch::stack(weights).to(target), torch::stack(biases).to(target).unsqueeze(2)};
+			weights.clear();
+			biases.clear();
+			return layer;
+		};
+		for(const auto &bot : bots)
+		{
+			auto params = bot->lstm->named_parameters();
+			weights.push_back(params["weight_ih_l0"]);
+			biases.push_back(params["bias_ih_l0"]);
+		}
+		Input = pack();
+		for(const auto &bot : bots)
+		{
+			auto params = bot->lstm->named_parameters();
+			weights.push_back(params["weight_hh_l0"]);
+			biases.push_back(params["bias_hh_l0"]);
+		}
+		Hidden = pack();
+		Head.clear();
+		for(size_t i = 0; i < bots.front()->actor_network->size(); i += 2)
+		{
+			for(const auto &bot : bots)
+			{
+				const auto &linear = bot->actor_network->at<torch::nn::LinearImpl>(i);
+				weights.push_back(linear.weight);
+				biases.push_back(linear.bias);
+			}
+			Head.push_back(pack());
+		}
+	}
+
+	std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> Forward(
+		const torch::Tensor &obs, const torch::Tensor &h, const torch::Tensor &c) const
+	{
+		// LibTorch single-layer LSTM gate order is input, forget, cell, output.
+		auto gates = (Input.Apply(obs) + Hidden.Apply(h.squeeze(0))).chunk(4, 1);
+		auto nextC = gates[1].sigmoid() * c.squeeze(0) + gates[0].sigmoid() * gates[2].tanh();
+		auto nextH = gates[3].sigmoid() * nextC.tanh();
+		auto x = nextH;
+		for(size_t i = 0; i < Head.size(); ++i)
+		{
+			x = Head[i].Apply(x);
+			if(i + 1 < Head.size())
+				x = x.relu();
+		}
+		auto logits = ActorCriticImpl::AddBearing(x, obs);
+		return {logits, nextH.unsqueeze(0), nextC.unsqueeze(0)};
+	}
+};

@@ -62,6 +62,9 @@ ActorCritic ac_work;
 static ActorCritic anchor, challenger;
 static torch::Tensor challengerH, challengerC;
 static torch::Tensor anchorH, anchorC;
+static torch::Tensor anchorRows, challengerRows;
+static OpponentBatch opponents;
+static bool batchOpponents = false;
 std::shared_ptr<torch::optim::Adam> opt;
 //std::shared_ptr<torch::optim::ReduceLROnPlateauScheduler> scheduler;
 
@@ -140,6 +143,7 @@ void generate_random_hyperparameters()
 void ModelManager::ResetCUDAGraph()
 {
 	graph.reset();
+	opponents = {};
 	graph_recorded = false;
 	warmup_index = 0;
 	if(!input_to_model_id.empty())
@@ -161,6 +165,13 @@ void ModelManager::ResetCUDAGraph()
 
 	if(is_training)
 	{
+		if(batchOpponents && !old_bots_indexes.empty())
+		{
+			std::vector<ActorCritic> bots;
+			for(int row : old_bots_indexes)
+				bots.push_back(old_ac.at(input_to_model_id.at(row)));
+			opponents.Pack(bots, device);
+		}
 		int old_models_count = (int)old_bots_indexes.size();
 		graph_input_tensors = torch::empty({old_models_count, n_in}, torch::kCUDA);
 		graph_h_input_tensors = torch::zeros({lstm_layers, old_models_count, h_lstm}, torch::kCUDA);
@@ -223,6 +234,10 @@ ModelManager::ModelManager(bool is_training, std::string train_folder, size_t ba
 		std::cout << (supported ? "BF16 linear layers enabled" : "BF16 unavailable on this GPU; using FP32") << std::endl;
 	}
 
+
+	const char *batch = std::getenv("DDNET_NN_BATCH_OPPONENTS");
+	batchOpponents = is_training && lstm_layers == 1 && !ac_work->BFloat16Heads &&
+		(!batch || std::strcmp(batch, "0") != 0);
 
 	h_lstm_states_saved = torch::zeros({lstm_layers, count_bots, h_lstm}, torch::kCUDA);
 	c_lstm_states_saved = torch::zeros({lstm_layers, count_bots, h_lstm}, torch::kCUDA);
@@ -430,6 +445,12 @@ void ModelManager::ObservePoint(int oldBot, bool learnerWon)
 
 void ModelManager::ResetAnchor()
 {
+	if(!anchorRows.defined())
+	{
+		auto courts = torch::arange(EvaluationCourts, torch::TensorOptions().device(device).dtype(torch::kLong));
+		challengerRows = courts * 2 + courts.remainder(2);
+		anchorRows = courts * 2 + (courts + 1).remainder(2);
+	}
 	anchorH = torch::zeros({lstm_layers, EvaluationCourts, h_lstm}, device);
 	anchorC = torch::zeros_like(anchorH);
 	challengerH = torch::zeros_like(anchorH);
@@ -565,10 +586,12 @@ bool ModelManager::ReloadCachedModels()
 			s_Pfsp.Cache.push_back(file);
 			ActorCritic old_model;
 			old_model->Initialize(n_in, n_out, h_start, h_lstm, lstm_layers, std_dev);
-			torch::load(old_model, model_path);
+			// Only the selected, packed actor weights need GPU memory during rollouts.
+			torch::load(old_model, model_path, batchOpponents ? torch::kCPU : device);
 			old_model->eval();
 			old_model->BFloat16Heads = ac_work->BFloat16Heads;
-			old_model->to(device);
+			if(!batchOpponents)
+				old_model->to(device);
 			old_ac.push_back(old_model);
 			if(old_ac.size() == count_cached_old_models)
 			{
@@ -702,6 +725,14 @@ std::vector<ModelOutput> ModelManager::Decide(
 				graph_log_probs.index_copy_(0, input_to_model_id_tensor_current_indexes, ac_work->LogProbParts(logits, sampled));
 			h_lstm_states.index_copy_(1, input_to_model_id_tensor_current_indexes, h);
 			c_lstm_states.index_copy_(1, input_to_model_id_tensor_current_indexes, c);
+			if(!opponents.Head.empty())
+			{
+				auto [scores, nextH, nextC] = opponents.Forward(graph_input_tensors, graph_h_input_tensors, graph_c_input_tensors);
+				graph_actions.index_copy_(0, input_to_model_id_tensor_old_indexes, process_old_model_batch(scores));
+				h_lstm_states.index_copy_(1, input_to_model_id_tensor_old_indexes, nextH);
+				c_lstm_states.index_copy_(1, input_to_model_id_tensor_old_indexes, nextC);
+				return;
+			}
 			for(size_t i = 0; i < old_bots_indexes.size(); ++i)
 			{
 				auto [opponentLogits, opponentH, opponentC] = old_ac[input_to_model_id[old_bots_indexes[i]]]->actor_forward(
@@ -741,6 +772,19 @@ std::vector<ModelOutput> ModelManager::Decide(
 			actions.push_back(graph_actions.clone());
 			log_probs.push_back(graph_log_probs.clone());
 		}
+		// Reuse the uploaded observations and merge league actions before the
+		// single download. League policies and memory can change between replays.
+		if(RatingActive)
+		{
+			auto play = [&](ActorCritic &policy, const torch::Tensor &rows, torch::Tensor &memoryH, torch::Tensor &memoryC) {
+				auto [scores, nextH, nextC] = policy->actor_forward(state.index_select(0, rows), memoryH, memoryC);
+				memoryH = nextH;
+				memoryC = nextC;
+				graph_actions.index_copy_(0, rows, process_old_model_batch(scores));
+			};
+			play(anchor, anchorRows, anchorH, anchorC);
+			play(ChallengerFile.empty() ? ac_work : challenger, challengerRows, challengerH, challengerC);
+		}
 		pinned_actions.copy_(graph_actions, true);
 		c10::cuda::getCurrentCUDAStream().synchronize();
 		hostActions = pinned_actions;
@@ -749,25 +793,6 @@ std::vector<ModelOutput> ModelManager::Decide(
 		measure_time = downloaded;
 	}
 	outputs.reserve(input_inputs.size());
-	// Evaluate both policies in equal-sized batches outside graph capture and PPO.
-	if(RatingActive)
-	{
-		auto play = [&](ActorCritic &policy, int offset, torch::Tensor &memoryH, torch::Tensor &memoryC) {
-			ModelInputInputs players[EvaluationCourts];
-			auto index = [offset](int court) { return 2 * court + ((court + offset) % 2); };
-			for(int court = 0; court < EvaluationCourts; ++court)
-				players[court] = input_inputs.at(index(court));
-			auto obs = torch::from_blob(players, {EvaluationCourts, n_in}, torch::kFloat32).to(device);
-			auto [scores, nextH, nextC] = policy->actor_forward(obs, memoryH, memoryC);
-			memoryH = nextH;
-			memoryC = nextC;
-			auto moves = process_old_model_batch(scores).cpu();
-			for(int court = 0; court < EvaluationCourts; ++court)
-				hostActions.select(0, index(court)).copy_(moves.select(0, court));
-		};
-		play(anchor, 1, anchorH, anchorC);
-		play(ChallengerFile.empty() ? ac_work : challenger, 0, challengerH, challengerC);
-	}
 	auto a = hostActions.accessor<float, 2>();
 	for(size_t i = 0; i < input_inputs.size(); ++i)
 	{
